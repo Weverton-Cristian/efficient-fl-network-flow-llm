@@ -1,14 +1,19 @@
+import concurrent.futures
+import csv
+import hashlib
+import json
+import math
 import os
 import random
-import math
-import json
-import csv
+import tempfile
 import time
 import traceback
-import torch
+from collections.abc import Mapping
+from statistics import median
+
 import numpy as np
+import torch
 from datasets import load_from_disk
-import concurrent.futures
 
 from src.models.model_loader import initialize_global_model
 from src.monitoring import (
@@ -17,7 +22,8 @@ from src.monitoring import (
     TelemetryMetricsWriter,
     partition_client_results,
 )
-from .client import ClientTrainer
+
+from .client import ClientTrainer, derive_client_seed
 
 
 def format_time(seconds):
@@ -41,20 +47,6 @@ def train_client_process(args):
     Isso é necessário para o paralelismo com ProcessPoolExecutor.
     """
     client_id, config, round_num, learning_rate, gpu_id = args
-
-    # Derive a stable per-client/per-round seed so local training remains
-    # reproducible even when clients run in spawned worker processes.
-    base_seed = int(config.get("random_seed", 42))
-    derived_seed = base_seed + (int(round_num) * 1000) + int(client_id)
-    random.seed(derived_seed)
-    np.random.seed(derived_seed)
-    torch.manual_seed(derived_seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(derived_seed)
-
-    # Define qual GPU este processo deve usar
-    if torch.cuda.is_available():
-        torch.cuda.set_device(gpu_id)
 
     print(f"Iniciando treinamento para o cliente {client_id} na GPU {gpu_id}")
     return execute_client_training(
@@ -90,6 +82,15 @@ def execute_client_training(
     resource_metrics = {}
 
     try:
+        derived_seed = derive_client_seed(config, round_num, client_id)
+        if torch.cuda.is_available() and gpu_id is not None:
+            torch.cuda.set_device(gpu_id)
+        random.seed(derived_seed)
+        np.random.seed(derived_seed)
+        torch.manual_seed(derived_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(derived_seed)
+
         monitor = ResourceMonitor(config, gpu_id=gpu_id)
         monitor.start()
         monitor_started = True
@@ -127,11 +128,16 @@ def execute_client_training(
 
     # Raw samples are intentionally not transferred through multiprocessing in
     # this first version; only their aggregate count is persisted.
+    if not isinstance(resource_metrics, dict):
+        resource_metrics = {}
     resource_metrics.pop("raw_samples", None)
-    training_metrics = (
-        dict(client_trainer.last_training_metrics)
+    raw_training_metrics = (
+        getattr(client_trainer, "last_training_metrics", {})
         if client_trainer is not None
         else {}
+    )
+    training_metrics = (
+        dict(raw_training_metrics) if isinstance(raw_training_metrics, Mapping) else {}
     )
     training_metrics.update(resource_metrics)
 
@@ -164,6 +170,8 @@ class FederatedServer:
 
         # Métricas de custo de comunicação por rodada (tamanho dos updates)
         self.communication_metrics = []
+        self.selected_clients_seen = set()
+        self.selection_eligible_clients = 0
 
         # Optional training telemetry. Disabled by default for backward compatibility.
         # Reuse the monitor's strict boolean parser so CLI/string values have
@@ -295,7 +303,7 @@ class FederatedServer:
         )
 
     def _weights_size_bytes(self, weights_dict):
-        """Returns total serialized size in bytes for a state_dict-like object."""
+        """Return raw tensor payload bytes for a state_dict-like object."""
         total = 0
         if not weights_dict:
             return 0
@@ -313,24 +321,46 @@ class FederatedServer:
                 total += int(v.numel())
         return int(total)
 
-    def _record_round_communication(self, round_num, client_ids, client_updates):
+    def _record_round_communication(
+        self,
+        round_num,
+        selected_client_ids,
+        successful_client_ids,
+        client_updates,
+    ):
+        if len(successful_client_ids) != len(client_updates):
+            raise ValueError(
+                "successful_client_ids and client_updates must have the same length"
+            )
         sizes = [self._weights_size_bytes(u) for u in client_updates]
         params = [self._weights_num_params(u) for u in client_updates]
         total_bytes = int(sum(sizes))
         total_params = int(sum(params))
 
         if sizes:
-            sizes_sorted = sorted(sizes)
-            median_bytes = float(sizes_sorted[len(sizes_sorted) // 2])
-            mean_bytes = float(total_bytes / len(sizes_sorted))
+            median_bytes = float(median(sizes))
+            mean_bytes = float(total_bytes / len(sizes))
         else:
             median_bytes = float("nan")
             mean_bytes = float("nan")
 
+        seen = getattr(self, "selected_clients_seen", set())
+        eligible_count = int(getattr(self, "selection_eligible_clients", 0))
+        selection_coverage = (
+            float(len(seen) / eligible_count) if eligible_count > 0 else None
+        )
+
         self.communication_metrics.append(
             {
                 "round": int(round_num),
-                "num_selected_clients": int(len(client_ids)),
+                "num_selected_clients": int(len(selected_client_ids)),
+                "num_successful_clients": int(len(successful_client_ids)),
+                "num_updates": int(len(client_updates)),
+                "selected_client_ids": list(selected_client_ids),
+                "successful_client_ids": list(successful_client_ids),
+                "selection_unique_clients_cumulative": int(len(seen)),
+                "selection_eligible_clients": eligible_count,
+                "selection_coverage_fraction": selection_coverage,
                 "lora": bool(self.config.get("lora", False)),
                 "lora_rank": int(self.config.get("lora_rank", 0))
                 if self.config.get("lora", False)
@@ -344,11 +374,14 @@ class FederatedServer:
                 "data_distribution_strategy": str(
                     self.config.get("data_distribution_strategy", "iid")
                 ),
-                # FedProx parameters
                 "fedprox_mu": float(self.config.get("fedprox_mu", 0.0)),
-                "aggregation_method": "FedProx"
+                "aggregation_method": "FedAvg",
+                "aggregation_weighting": "sample_count"
+                if self.config.get("use_weighted_aggregation", False)
+                else "uniform",
+                "local_objective": "FedProx"
                 if self.config.get("fedprox_mu", 0.0) > 0
-                else "FedAvg",
+                else "standard",
                 "bytes_total": total_bytes,
                 "bytes_mean_per_client": mean_bytes,
                 "bytes_median_per_client": median_bytes,
@@ -371,6 +404,176 @@ class FederatedServer:
             writer.writerows(self.communication_metrics)
         print(f"Communication metrics saved to: {out_path}")
 
+    def _client_split_fingerprint(self):
+        """Fingerprint the inputs that determine persistent client shards."""
+
+        fingerprint_keys = (
+            "dataset_name",
+            "data_base_path",
+            "model_name",
+            "hf_revision",
+            "training_task",
+            "max_length",
+            "eval_max_length",
+            "use_legacy_tokenization",
+            "use_legacy_trainer",
+            "num_clients",
+            "random_seed",
+            "data_distribution_strategy",
+            "non_iid_alpha",
+            "legacy_client_split",
+            "legacy_seed",
+            "legacy_client_eval_split",
+        )
+        tokenized_dataset_path = os.path.join(
+            self.config["data_base_path"],
+            self.config["dataset_name"],
+            "processed",
+            "tokenized",
+        )
+        dataset_metadata = hashlib.sha256()
+        metadata_names = {"dataset_dict.json", "dataset_info.json", "state.json"}
+        if os.path.isdir(tokenized_dataset_path):
+            for root, directories, files in os.walk(tokenized_dataset_path):
+                directories.sort()
+                for filename in sorted(files):
+                    if filename not in metadata_names:
+                        continue
+                    path = os.path.join(root, filename)
+                    relative = os.path.relpath(path, tokenized_dataset_path)
+                    dataset_metadata.update(relative.encode("utf-8"))
+                    with open(path, "rb") as handle:
+                        dataset_metadata.update(handle.read())
+
+        payload = {
+            "schema_version": 1,
+            "config": {key: self.config.get(key) for key in fingerprint_keys},
+            "tokenized_dataset_metadata_sha256": dataset_metadata.hexdigest(),
+        }
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    @staticmethod
+    def _write_client_split_metadata(metadata_path, payload):
+        """Atomically persist shard metadata after every shard is complete."""
+
+        os.makedirs(os.path.dirname(metadata_path), exist_ok=True)
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=os.path.dirname(metadata_path),
+                prefix=".client_data_metadata.",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temp_path = handle.name
+                json.dump(payload, handle, sort_keys=True)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp_path, metadata_path)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+    def _reuse_valid_client_shards(
+        self,
+        client_data_base_path,
+        metadata_path,
+        expected_fingerprint,
+    ):
+        """Validate an existing shard set; return False when none exists."""
+
+        if not os.path.isdir(client_data_base_path):
+            return False
+
+        existing = os.listdir(client_data_base_path)
+        actual_shards = {
+            name
+            for name in existing
+            if name.startswith("client_")
+            and name[len("client_") :].isdigit()
+            and os.path.isdir(os.path.join(client_data_base_path, name))
+        }
+        metadata_exists = os.path.isfile(metadata_path)
+        if not actual_shards and not metadata_exists:
+            return False
+
+        expected_shards = {
+            f"client_{client_id}" for client_id in range(self.config["num_clients"])
+        }
+        if actual_shards != expected_shards:
+            missing = sorted(expected_shards - actual_shards)
+            unexpected = sorted(actual_shards - expected_shards)
+            raise RuntimeError(
+                "Existing client shards are incomplete or incompatible. "
+                f"Missing={missing}, unexpected={unexpected}. Use a new "
+                "simulation_name or remove the stale shard directory explicitly."
+            )
+        if not metadata_exists:
+            raise RuntimeError(
+                "Existing client shards have no fingerprint metadata. Use a new "
+                "simulation_name or remove the stale shard directory explicitly."
+            )
+
+        try:
+            with open(metadata_path, encoding="utf-8") as handle:
+                metadata = json.load(handle)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(
+                f"Client shard metadata is unreadable: {metadata_path}"
+            ) from exc
+
+        if not isinstance(metadata, dict) or metadata.get("schema_version") != 1:
+            raise RuntimeError(
+                "Client shard metadata uses an unsupported legacy schema. Use a new "
+                "simulation_name or regenerate the shards explicitly."
+            )
+        if metadata.get("fingerprint") != expected_fingerprint:
+            raise RuntimeError(
+                "Existing client shards were created with a different dataset or "
+                "split configuration. Refusing to mix experiment data."
+            )
+        if int(metadata.get("num_clients", -1)) != int(self.config["num_clients"]):
+            raise RuntimeError("Client shard metadata has an incompatible num_clients")
+
+        raw_counts = metadata.get("sample_counts")
+        if not isinstance(raw_counts, dict):
+            raise RuntimeError("Client shard metadata has no valid sample_counts map")
+        try:
+            counts = {int(key): int(value) for key, value in raw_counts.items()}
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("Client shard sample counts are invalid") from exc
+        expected_ids = set(range(self.config["num_clients"]))
+        if set(counts) != expected_ids or any(count < 0 for count in counts.values()):
+            raise RuntimeError("Client shard sample counts are incomplete or invalid")
+
+        for client_id, expected_count in counts.items():
+            shard_path = os.path.join(
+                client_data_base_path, f"client_{client_id}"
+            )
+            try:
+                actual_count = len(load_from_disk(shard_path))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not validate client shard {client_id}: {shard_path}"
+                ) from exc
+            if actual_count != expected_count:
+                raise RuntimeError(
+                    f"Client shard {client_id} has {actual_count} samples, but "
+                    f"metadata declares {expected_count}."
+                )
+
+        self.client_sample_counts = counts
+        print("Validated existing client data shards and configuration fingerprint.")
+        return True
+
     def _split_data_for_clients(self):
         """
         Splits the main tokenized dataset into shards for each client.
@@ -383,7 +586,9 @@ class FederatedServer:
             client_data_base_path = os.path.join(
                 self.config["results_path"], self.config["simulation_name"], "round_0"
             )
-            metadata_path = None
+            metadata_path = os.path.join(
+                client_data_base_path, "client_data_metadata.json"
+            )
         else:
             client_data_base_path = os.path.join(
                 self.config["results_path"],
@@ -394,50 +599,13 @@ class FederatedServer:
                 client_data_base_path, "client_data_metadata.json"
             )
 
-        # Avoid re-splitting if already done (only if shards exist).
-        if os.path.exists(client_data_base_path):
-            existing = []
-            try:
-                existing = os.listdir(client_data_base_path)
-            except Exception:
-                existing = []
-
-            has_shards = any(name.startswith("client_") for name in existing)
-            if has_shards:
-                print("Client data shards already exist. Skipping split.")
-                # Tenta carregar metadados previamente salvos para uso em seleção/agragação
-                if metadata_path and os.path.exists(metadata_path):
-                    try:
-                        with open(metadata_path, "r") as f:
-                            data = json.load(f)
-                        # Converte chaves para int
-                        self.client_sample_counts = {
-                            int(k): int(v) for k, v in data.items()
-                        }
-                        print("Loaded client sample counts metadata.")
-                    except Exception as e:
-                        print(f"Warning: Failed to load client metadata: {e}")
-                else:
-                    # Best-effort: infere contagens carregando os datasets de cada cliente
-                    print(
-                        "Client metadata not found. Inferring sample counts from disk..."
-                    )
-                    self.client_sample_counts = {}
-                    for client_id in range(self.config["num_clients"]):
-                        client_path = os.path.join(
-                            client_data_base_path, f"client_{client_id}"
-                        )
-                        if os.path.exists(client_path):
-                            try:
-                                client_dataset = load_from_disk(client_path)
-                                self.client_sample_counts[client_id] = len(
-                                    client_dataset
-                                )
-                            except Exception as e:
-                                print(
-                                    f"  Warning: Could not load data for client {client_id}: {e}"
-                                )
-                return
+        expected_fingerprint = self._client_split_fingerprint()
+        if self._reuse_valid_client_shards(
+            client_data_base_path,
+            metadata_path,
+            expected_fingerprint,
+        ):
+            return
 
         os.makedirs(client_data_base_path, exist_ok=True)
 
@@ -529,7 +697,8 @@ class FederatedServer:
             # cada "dispositivo" (src_ip) fica inteiro em um único cliente.
             if "src_ip" not in dataset.column_names:
                 print(
-                    "Warning: 'src_ip' column not found in tokenized dataset. Falling back to IID split."
+                    "Warning: 'src_ip' column not found in tokenized dataset. "
+                    "Falling back to IID split."
                 )
                 for i in range(num_clients):
                     client_splits[i] = indices[i::num_clients]
@@ -563,12 +732,15 @@ class FederatedServer:
                 os.path.join(client_data_base_path, f"client_{client_id}")
             )
 
-        if metadata_path:
-            try:
-                with open(metadata_path, "w") as f:
-                    json.dump(self.client_sample_counts, f)
-            except Exception as e:
-                print(f"Warning: Failed to save client metadata: {e}")
+        self._write_client_split_metadata(
+            metadata_path,
+            {
+                "schema_version": 1,
+                "fingerprint": expected_fingerprint,
+                "num_clients": int(num_clients),
+                "sample_counts": self.client_sample_counts,
+            },
+        )
 
         print(
             f"Data successfully split for {num_clients} clients using strategy '{strategy}'."
@@ -597,64 +769,159 @@ class FederatedServer:
 
     def _set_adapters(self, model, aggregated_adapters):
         """Updates the model with aggregated LoRA adapter weights."""
-        for name, param in model.named_parameters():
-            if name in aggregated_adapters:
-                param.data.copy_(aggregated_adapters[name].to(self.device))
+        trainable = {
+            name: param
+            for name, param in model.named_parameters()
+            if param.requires_grad
+        }
+        if set(aggregated_adapters) != set(trainable):
+            raise ValueError(
+                "Aggregated adapter keys do not match global trainable parameters"
+            )
+        with torch.no_grad():
+            for name, param in trainable.items():
+                value = aggregated_adapters[name].to(
+                    device=param.device,
+                    dtype=param.dtype,
+                )
+                param.copy_(value)
+
+    def _expected_update_state(self):
+        if self.config["lora"]:
+            return {
+                name: param
+                for name, param in self.global_model.named_parameters()
+                if param.requires_grad
+            }
+        return dict(self.global_model.state_dict())
+
+    def _validate_client_updates(self, client_weights_list, client_ids):
+        if not client_weights_list:
+            raise ValueError("At least one client update is required for aggregation")
+        if client_ids is None:
+            raise ValueError("client_ids are required for aggregation")
+        if len(client_ids) != len(client_weights_list):
+            raise ValueError(
+                "client_ids and client_weights_list must have the same length"
+            )
+        if len(set(client_ids)) != len(client_ids):
+            raise ValueError("client_ids must be unique within one aggregation")
+
+        expected_state = self._expected_update_state()
+        expected_keys = set(expected_state)
+        if not expected_keys:
+            raise ValueError("The global model exposes no parameters to aggregate")
+
+        for client_id, update in zip(
+            client_ids, client_weights_list, strict=True
+        ):
+            if not isinstance(update, Mapping) or not update:
+                raise ValueError(f"Client {client_id} returned an invalid empty update")
+            update_keys = set(update)
+            if update_keys != expected_keys:
+                missing = sorted(expected_keys - update_keys)
+                unexpected = sorted(update_keys - expected_keys)
+                raise ValueError(
+                    f"Client {client_id} update keys do not match the global model. "
+                    f"Missing={missing}, unexpected={unexpected}"
+                )
+
+            for key, expected_tensor in expected_state.items():
+                tensor = update[key]
+                if not isinstance(tensor, torch.Tensor):
+                    raise ValueError(
+                        f"Client {client_id} update {key!r} is not a tensor"
+                    )
+                if tuple(tensor.shape) != tuple(expected_tensor.shape):
+                    raise ValueError(
+                        f"Client {client_id} update {key!r} has shape "
+                        f"{tuple(tensor.shape)}, expected {tuple(expected_tensor.shape)}"
+                    )
+                if tensor.dtype != expected_tensor.dtype:
+                    raise ValueError(
+                        f"Client {client_id} update {key!r} has dtype "
+                        f"{tensor.dtype}, expected {expected_tensor.dtype}"
+                    )
+                if torch.is_floating_point(tensor) and not bool(
+                    torch.isfinite(tensor).all().item()
+                ):
+                    raise ValueError(
+                        f"Client {client_id} update {key!r} contains NaN or Infinity"
+                    )
+
+        return expected_state
 
     def _aggregate_models(self, client_weights_list, client_ids=None):
         """
         Aggregates client model weights (adapters or full) using FedAvg.
         The aggregation is done on the CPU.
         """
-        # The keys are the same for all clients, so we can take them from the first one.
-        if not client_weights_list:
-            print("Warning: Client weights list is empty. Skipping aggregation.")
-            return
-
+        expected_state = self._validate_client_updates(
+            client_weights_list,
+            client_ids,
+        )
         aggregated_weights = {}
-        weight_keys = client_weights_list[0].keys()
 
         # Configuração opcional: agregação ponderada pelo número de amostras por cliente
         use_weighted_agg = self.config.get("use_weighted_aggregation", False)
         sample_weights = None
-        if use_weighted_agg and client_ids is not None and self.client_sample_counts:
-            counts = [self.client_sample_counts.get(cid, 0) for cid in client_ids]
-            total = sum(counts)
-            if total > 0:
-                sample_weights = [c / total for c in counts]
-            else:
-                print(
-                    "Warning: Sample counts sum to zero. Falling back to unweighted aggregation."
+        if use_weighted_agg:
+            missing_counts = [
+                client_id
+                for client_id in client_ids
+                if self.client_sample_counts.get(client_id, 0) <= 0
+            ]
+            if missing_counts:
+                raise ValueError(
+                    "Weighted aggregation requires a positive sample count for every "
+                    f"successful client; invalid clients={missing_counts}"
                 )
-                sample_weights = None
+            counts = [self.client_sample_counts[client_id] for client_id in client_ids]
+            total = float(sum(counts))
+            sample_weights = [count / total for count in counts]
+        else:
+            sample_weights = [1.0 / len(client_weights_list)] * len(
+                client_weights_list
+            )
 
-        for key in weight_keys:
-            # Stack all tensors for the current key from all clients and average them.
-            # The tensors are on the CPU, so this uses RAM, not VRAM.
-            if sample_weights is not None:
-                stacked = torch.stack(
-                    [
-                        sample_weights[i] * client_weights_list[i][key]
-                        for i in range(len(client_weights_list))
-                    ],
-                    dim=0,
+        for key, expected_tensor in expected_state.items():
+            tensors = [update[key] for update in client_weights_list]
+            if torch.is_floating_point(expected_tensor):
+                float64 = getattr(torch, "float64", None)
+                accumulation_dtype = (
+                    float64
+                    if float64 is not None and expected_tensor.dtype == float64
+                    else torch.float32
                 )
-                aggregated_weights[key] = torch.sum(stacked, dim=0)
-            else:
-                aggregated_weights[key] = torch.mean(
-                    torch.stack([weights[key] for weights in client_weights_list]),
-                    dim=0,
+                accumulator = torch.zeros_like(
+                    tensors[0], dtype=accumulation_dtype
                 )
+                for weight, tensor in zip(sample_weights, tensors, strict=True):
+                    accumulator.add_(
+                        tensor.to(dtype=accumulation_dtype), alpha=weight
+                    )
+                aggregated = accumulator.to(dtype=expected_tensor.dtype)
+                if not bool(torch.isfinite(aggregated).all().item()):
+                    raise ValueError(
+                        f"Aggregated update {key!r} contains NaN or Infinity"
+                    )
+                aggregated_weights[key] = aggregated
+                continue
+
+            reference = tensors[0]
+            if any(not torch.equal(reference, tensor) for tensor in tensors[1:]):
+                raise ValueError(
+                    f"Non-floating buffer {key!r} differs between client updates; "
+                    "there is no safe averaging policy"
+                )
+            aggregated_weights[key] = reference.detach().to("cpu").clone()
 
         if self.config["lora"]:
             self._set_adapters(self.global_model, aggregated_weights)
         else:
-            # For full fine-tuning, update the entire model state dict
-            # Move weights to GPU before loading them into the model
-            gpu_aggregated_weights = {
-                k: v.to(self.device) for k, v in aggregated_weights.items()
-            }
-            self.global_model.load_state_dict(gpu_aggregated_weights)
+            # load_state_dict copies CPU tensors into the model's existing device,
+            # avoiding an additional full-model allocation on the GPU.
+            self.global_model.load_state_dict(aggregated_weights, strict=True)
 
     @staticmethod
     def _round_failure_message(
@@ -696,26 +963,49 @@ class FederatedServer:
         Selects clients for the current round according to the configured strategy.
         Supports uniform random selection and selection proportional to local data size.
         """
-        num_clients = self.config["num_clients"]
-        requested = int(num_clients * self.config["client_frac"])
+        num_clients = int(self.config["num_clients"])
+        if num_clients <= 0:
+            raise ValueError("num_clients must be a positive integer")
+        client_frac = float(self.config["client_frac"])
+        if not 0.0 < client_frac <= 1.0:
+            raise ValueError("client_frac must be in the interval (0, 1]")
+
+        requested = int(num_clients * client_frac)
         num_selected_clients = max(1, min(num_clients, requested))
         all_clients = list(range(num_clients))
         base_seed = int(self.config.get("random_seed", 42))
+        if self.client_sample_counts:
+            eligible_clients = [
+                client_id
+                for client_id in all_clients
+                if self.client_sample_counts.get(client_id, 0) > 0
+            ]
+        else:
+            eligible_clients = all_clients
+        if not eligible_clients:
+            raise RuntimeError("No client with a non-empty shard is eligible for training")
+        num_selected_clients = min(num_selected_clients, len(eligible_clients))
+        self.selection_eligible_clients = len(eligible_clients)
 
         strategy = self.config.get("client_selection_strategy", "uniform")
 
+        def finalize_selection(selected_clients_ids):
+            selected_clients_ids = [int(client_id) for client_id in selected_clients_ids]
+            seen = getattr(self, "selected_clients_seen", set())
+            seen.update(selected_clients_ids)
+            self.selected_clients_seen = seen
+            coverage = len(seen) / len(eligible_clients)
+            print(
+                "Client selection coverage: "
+                f"{len(seen)}/{len(eligible_clients)} ({coverage:.1%})"
+            )
+            return selected_clients_ids
+
         if strategy == "data_size_proportional" and self.client_sample_counts:
             eligible = [
-                (cid, self.client_sample_counts.get(cid, 0)) for cid in all_clients
+                (cid, self.client_sample_counts[cid]) for cid in eligible_clients
             ]
-            eligible = [(cid, c) for cid, c in eligible if c > 0]
-            if not eligible:
-                print(
-                    "Warning: Invalid or zero client sample counts. Falling back to uniform selection."
-                )
-                return random.sample(all_clients, num_selected_clients)
-
-            eligible_clients, eligible_counts = zip(*eligible)
+            eligible_clients, eligible_counts = zip(*eligible, strict=True)
             total = float(sum(eligible_counts))
             probabilities = [float(c) / total for c in eligible_counts]
 
@@ -735,24 +1025,57 @@ class FederatedServer:
                 p=np.array(probabilities, dtype=float),
             ).tolist()
             print(
-                f"Client selection strategy 'data_size_proportional' selected: {selected_clients_ids}"
+                "Client selection strategy 'data_size_proportional' selected: "
+                f"{selected_clients_ids}"
             )
-            return selected_clients_ids
+            return finalize_selection(selected_clients_ids)
+
+        if strategy == "round_robin":
+            ordered_clients = sorted(eligible_clients)
+            start = (
+                base_seed + (int(round_num) - 1) * num_selected_clients
+            ) % len(ordered_clients)
+            selected_clients_ids = [
+                ordered_clients[(start + offset) % len(ordered_clients)]
+                for offset in range(num_selected_clients)
+            ]
+            total_rounds = int(self.config.get("num_rounds", 1))
+            if int(round_num) == 1 and total_rounds * num_selected_clients < len(
+                ordered_clients
+            ):
+                print(
+                    "Warning: round_robin cannot cover every eligible client with "
+                    f"num_rounds={total_rounds} and {num_selected_clients} clients/round."
+                )
+            print(
+                "Client selection strategy 'round_robin' selected: "
+                f"{selected_clients_ids}"
+            )
+            return finalize_selection(selected_clients_ids)
+
+        if strategy != "uniform":
+            raise ValueError(f"Unknown client_selection_strategy: {strategy!r}")
 
         # Estratégia padrão: seleção uniforme aleatória
         if bool(self.config.get("legacy_client_selection_systemrandom", False)):
             legacy_seed = self.config.get("legacy_seed")
             if legacy_seed is None:
                 rs = random.Random(base_seed + int(round_num))
-                selected_clients_ids = rs.sample(all_clients, num_selected_clients)
+                selected_clients_ids = rs.sample(
+                    eligible_clients, num_selected_clients
+                )
             else:
                 rng = random.Random(int(legacy_seed) + int(round_num))
-                selected_clients_ids = rng.sample(all_clients, num_selected_clients)
+                selected_clients_ids = rng.sample(
+                    eligible_clients, num_selected_clients
+                )
         else:
             rng = random.Random(base_seed + int(round_num))
-            selected_clients_ids = rng.sample(all_clients, num_selected_clients)
+            selected_clients_ids = rng.sample(
+                eligible_clients, num_selected_clients
+            )
         print(f"Client selection strategy 'uniform' selected: {selected_clients_ids}")
-        return selected_clients_ids
+        return finalize_selection(selected_clients_ids)
 
     def run_federated_training(self):
         """The main federated training loop."""
@@ -796,6 +1119,12 @@ class FederatedServer:
             client_phase_start = time.perf_counter()
             gpu_id = torch.cuda.current_device() if torch.cuda.is_available() else None
 
+            # The client loads its own checkpoint. Keeping the global model on the
+            # same GPU would duplicate the backbone throughout local training.
+            self.global_model.to("cpu")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
             for batch_index, client_id in enumerate(selected_clients_ids, start=1):
                 result = execute_client_training(
                     client_id,
@@ -810,6 +1139,7 @@ class FederatedServer:
                     message = (result.error or {}).get("message", "unknown error")
                     print(f"Erro ao treinar cliente: client_{client_id}: {message}")
 
+            self.global_model.to(self.device)
             client_phase_seconds = time.perf_counter() - client_phase_start
             partitioned = partition_client_results(client_results)
 
@@ -875,6 +1205,7 @@ class FederatedServer:
                 # Communication metrics (bytes communicated this round)
                 self._record_round_communication(
                     round_num,
+                    selected_clients_ids,
                     partitioned.successful_client_ids,
                     partitioned.client_weights,
                 )
@@ -930,13 +1261,14 @@ class FederatedServer:
             )
 
             print(
-                f"Round {round_num} completed in {format_time(round_elapsed)} | Total: {format_time(total_elapsed)}"
+                f"Round {round_num} completed in {format_time(round_elapsed)} | "
+                f"Total: {format_time(total_elapsed)}"
             )
 
         # Final summary
         total_time = time.perf_counter() - training_start
         print(f"\n{'=' * 60}")
-        print(f"  TRAINING COMPLETE")
+        print("  TRAINING COMPLETE")
         print(f"  Total time: {format_time(total_time)}")
         print(f"  Avg per round: {format_time(total_time / total_rounds)}")
         print(f"{'=' * 60}")
@@ -1121,6 +1453,7 @@ class FederatedServer:
                 # Communication metrics (bytes communicated this round)
                 self._record_round_communication(
                     round_num,
+                    selected_clients_ids,
                     partitioned.successful_client_ids,
                     partitioned.client_weights,
                 )
@@ -1176,13 +1509,14 @@ class FederatedServer:
             )
 
             print(
-                f"Round {round_num} completed in {format_time(round_elapsed)} | Total: {format_time(total_elapsed)}"
+                f"Round {round_num} completed in {format_time(round_elapsed)} | "
+                f"Total: {format_time(total_elapsed)}"
             )
 
         # Final summary
         total_time = time.perf_counter() - training_start
         print(f"\n{'=' * 60}")
-        print(f"  TRAINING COMPLETE")
+        print("  TRAINING COMPLETE")
         print(f"  Total time: {format_time(total_time)}")
         print(f"  Avg per round: {format_time(total_time / total_rounds)}")
         print(f"{'=' * 60}")

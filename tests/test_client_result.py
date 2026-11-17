@@ -2,7 +2,6 @@ import pickle
 import sys
 import unittest
 
-
 # Import the pure telemetry contracts without loading an installed torch/NVML
 # stack through src.monitoring.__init__.  The modules under test do not need it.
 _missing = object()

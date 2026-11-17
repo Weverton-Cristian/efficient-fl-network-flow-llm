@@ -1,14 +1,16 @@
-import yaml
 import argparse
-import os
 import copy
+import multiprocessing as mp
+import os
 import random
-import numpy as np
-import torch
-from src.data_processing.wifi_processor import WiFiProcessor
-from src.federated_learning.server import FederatedServer
-from src.evaluation.evaluator import Evaluator
+from pathlib import Path
+
+import yaml
+
+from src.config_validation import validate_config
 from src.utils.hf import apply_hf_environment
+from src.utils.provenance import prepare_run_directory
+
 
 def _merge_overrides(base: dict, overrides: dict) -> dict:
     """
@@ -28,6 +30,11 @@ def _set_global_seed(config: dict) -> None:
     This does not make every CUDA kernel fully deterministic, but it does fix the
     project-level stochastic sources we control directly: Python, NumPy and torch.
     """
+    # Heavy dependencies are deliberately imported here so ``main.py --help``
+    # and configuration errors work even before the ML environment is installed.
+    import numpy as np
+    import torch
+
     seed = int(config.get("random_seed", 42))
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
@@ -37,18 +44,16 @@ def _set_global_seed(config: dict) -> None:
         torch.cuda.manual_seed_all(seed)
     print(f"Global random seed set to {seed}.")
 
-def main(config_path, config_overrides=None):
+def main(config_path, config_overrides=None, stages=None):
     """
     Main function to orchestrate the federated learning pipeline.
     """
     # 1. Load Configuration
-    try:
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
-    except FileNotFoundError:
-        print(f"Error: Configuration file not found at {config_path}")
-        return
+    with open(config_path, encoding="utf-8") as f:
+        config = yaml.safe_load(f)
     config = _merge_overrides(config, config_overrides)
+    config = validate_config(config)
+    requested_stages = list(stages or ("process", "train", "evaluate"))
 
     print("Configuration loaded successfully.")
     print(f"Starting simulation: {config.get('simulation_name', 'N/A')}")
@@ -57,44 +62,55 @@ def main(config_path, config_overrides=None):
     apply_hf_environment(config)
     _set_global_seed(config)
 
-    # 2. Execute Data Processing Pipeline
-    # This repository intentionally supports only the WiFi/network-flow pipeline.
-    print("\n--- Initializing Data Processing ---")
-    if config.get("dataset_name") != "wifi":
-        raise ValueError(
-            "This repository supports dataset_name='wifi' only. "
-            "Legacy datasets remain in the article repository."
+    project_root = os.path.dirname(os.path.abspath(__file__))
+    if "train" in requested_stages or "evaluate" in requested_stages:
+        prepare_run_directory(
+            config,
+            project_root=Path(project_root),
+            training_requested="train" in requested_stages,
         )
-    processor = WiFiProcessor(config)
 
-    processor.run()
+    if "process" in requested_stages:
+        from src.data_processing.wifi_processor import WiFiProcessor
+
+        print("\n--- Initializing Data Processing ---")
+        processor = WiFiProcessor(config)
+        processor.run()
 
     # 3. Execute Federated Training
-    print("\n--- Starting Federated Training ---")
-    server = FederatedServer(config)
-    server.run_federated_training()
-    print("--- Federated Training Complete ---")
+    if "train" in requested_stages:
+        from src.federated_learning.server import FederatedServer
+
+        print("\n--- Starting Federated Training ---")
+        server = FederatedServer(config)
+        server.run_federated_training()
+        print("--- Federated Training Complete ---")
 
     # 4. Execute Evaluation
-    print("\n--- Starting Evaluation ---")
-    evaluator = Evaluator(config)
-    evaluator.evaluate()
-    print("--- Evaluation Complete ---")
+    if "evaluate" in requested_stages:
+        from src.evaluation.evaluator import Evaluator
+
+        print("\n--- Starting Evaluation ---")
+        evaluator = Evaluator(config)
+        evaluator.evaluate()
+        print("--- Evaluation Complete ---")
 
     # 5. Optional additional evaluation runs (e.g., operational fpr_target + temporal metrics)
     evaluation_runs = config.get("evaluation_runs", [])
-    if evaluation_runs:
+    if "evaluate" in requested_stages and evaluation_runs:
         print("\n--- Starting Additional Evaluations (Overrides) ---")
         for i, run_cfg in enumerate(evaluation_runs, start=1):
             name = run_cfg.get("name", f"eval_{i}")
             overrides = run_cfg.get("overrides", {})
             eval_config = _merge_overrides(config, overrides)
+            # Keep the base filenames backward compatible while ensuring each
+            # named override receives its own result namespace.
+            if not overrides.get("evaluation_run_name"):
+                eval_config["evaluation_run_name"] = name
             print(f"\n--- Evaluation Override {i}/{len(evaluation_runs)}: {name} ---")
-            evaluator = Evaluator(eval_config)
+            evaluator = Evaluator(validate_config(eval_config))
             evaluator.evaluate()
         print("--- Additional Evaluations Complete ---")
-
-import multiprocessing as mp
 
 def _parse_cli_overrides(raw_overrides: list[str] | None) -> dict:
     """
@@ -129,6 +145,16 @@ if __name__ == "__main__":
         metavar="KEY=VALUE",
         help="Override a top-level YAML value. Can be used multiple times.",
     )
+    parser.add_argument(
+        "--stage",
+        dest="stages",
+        action="append",
+        choices=("process", "train", "evaluate"),
+        help=(
+            "Run only the selected stage. Repeat for multiple stages. "
+            "Default: process, train and evaluate."
+        ),
+    )
     args = parser.parse_args()
 
     # Define o método de início de multiprocessamento como 'spawn'.
@@ -146,4 +172,4 @@ if __name__ == "__main__":
     os.chdir(project_root)
 
     cli_overrides = _parse_cli_overrides(args.overrides)
-    main(args.config, cli_overrides)
+    main(args.config, cli_overrides, args.stages)

@@ -14,8 +14,9 @@ import statistics
 import threading
 import time
 import uuid as uuidlib
+from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any
 
 try:  # Optional: the project must still import without profiling dependencies.
     import psutil as _psutil
@@ -186,13 +187,13 @@ class ResourceMonitor:
         with self._sample_lock:
             return [dict(sample) for sample in self._samples]
 
-    def __enter__(self) -> "ResourceMonitor":
+    def __enter__(self) -> ResourceMonitor:
         return self.start()
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
         self.stop()
 
-    def start(self) -> "ResourceMonitor":
+    def start(self) -> ResourceMonitor:
         """Start a new measurement window and return ``self``."""
 
         if self._running:
@@ -967,7 +968,9 @@ class ResourceMonitor:
             return None, "unavailable"
 
         energy_joules = 0.0
-        for previous, current in zip(power_samples, power_samples[1:]):
+        for previous, current in zip(
+            power_samples, power_samples[1:], strict=False
+        ):
             elapsed = current["elapsed_seconds"] - previous["elapsed_seconds"]
             if elapsed > 0:
                 average_power = (

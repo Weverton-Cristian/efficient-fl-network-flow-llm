@@ -6,12 +6,11 @@ import random
 import sys
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-import torch
-import yaml
 
 def set_seed(seed: int) -> None:
+    import numpy as np
+    import torch
+
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
@@ -51,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--num_rounds",
         type=int,
         default=None,
-        help="Optional override for num_rounds. Use 0 with --benchmark_rounds to evaluate only benchmark rounds.",
+        help="Optional positive override for num_rounds.",
     )
     parser.add_argument(
         "--evaluation_output_dir",
@@ -59,37 +58,43 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional directory where evaluation CSVs should be written.",
     )
     parser.add_argument(
+        "--evaluation_run_name",
+        default=None,
+        help="Optional safe suffix used to namespace this evaluation's CSV files.",
+    )
+    parser.add_argument(
         "--threshold_selection",
-        default="fpr_target",
+        default=None,
         choices=["fpr_target", "f1_max"],
         help="Threshold policy for evaluation.",
     )
-    parser.add_argument("--fpr_target", type=float, default=0.10, help="Target benign FPR.")
+    parser.add_argument("--fpr_target", type=float, default=None, help="Target benign FPR.")
     parser.add_argument(
         "--benchmark_inference",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Also export inference_benchmark*.csv for the selected rounds.",
     )
     parser.add_argument(
         "--benchmark_rounds",
-        default="",
+        default=None,
         help="Comma-separated rounds to benchmark. Example: 1,6,12",
     )
     parser.add_argument(
         "--benchmark_num_samples",
         type=int,
-        default=200,
+        default=None,
         help="Number of samples used in inference benchmarking.",
     )
     parser.add_argument(
         "--benchmark_warmup",
         type=int,
-        default=10,
+        default=None,
         help="Warmup samples before timing inference.",
     )
     parser.add_argument(
         "--benchmark_batch_sizes",
-        default="",
+        default=None,
         help="Comma-separated benchmark batch sizes. Example: 1,8",
     )
     parser.add_argument(
@@ -101,70 +106,99 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval_samples_per_class",
         type=int,
-        default=0,
-        help="Optional balanced cap per class for faster comparable validation runs. Use 0 for full evaluation.",
+        default=None,
+        help=(
+            "Optional balanced cap per class for faster comparable validation runs. "
+            "Use 0 for full evaluation."
+        ),
     )
     parser.add_argument(
         "--top_k_values",
-        default="",
+        default=None,
         help="Optional comma-separated top-k values override. Example: 1 or 1,5",
     )
-    parser.add_argument("--eval_batch_size", type=int, default=None, help="Optional eval batch size override.")
+    parser.add_argument(
+        "--eval_batch_size",
+        type=int,
+        default=None,
+        help="Optional eval batch size override.",
+    )
     parser.add_argument(
         "--eval_torch_dtype",
         default=None,
-        choices=["float32", "float16", "bfloat16", None],
+        choices=["auto", "float32", "float16", "bfloat16"],
         help="Optional inference dtype override.",
     )
     parser.add_argument(
         "--eval_use_autocast",
-        action="store_true",
-        help="Enable autocast during evaluation.",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly enable or disable autocast during evaluation.",
     )
-    parser.add_argument("--seed", type=int, default=42, help="Evaluation seed.")
+    parser.add_argument("--seed", type=int, default=None, help="Evaluation seed override.")
     return parser
+
+
+def apply_cli_overrides(config: dict, args: argparse.Namespace) -> dict:
+    """Apply only options the caller explicitly supplied on the command line."""
+    updated = copy.deepcopy(config)
+    scalar_options = {
+        "simulation_name": args.simulation_name,
+        "num_rounds": args.num_rounds,
+        "evaluation_output_dir": args.evaluation_output_dir,
+        "evaluation_run_name": args.evaluation_run_name,
+        "threshold_selection": args.threshold_selection,
+        "fpr_target": args.fpr_target,
+        "benchmark_inference": args.benchmark_inference,
+        "benchmark_num_samples": args.benchmark_num_samples,
+        "benchmark_warmup": args.benchmark_warmup,
+        "calibration_num_samples": args.calibration_num_samples,
+        "eval_batch_size": args.eval_batch_size,
+        "eval_torch_dtype": args.eval_torch_dtype,
+        "eval_use_autocast": args.eval_use_autocast,
+    }
+    for key, value in scalar_options.items():
+        if value is not None:
+            updated[key] = value
+
+    list_options = {
+        "benchmark_rounds": args.benchmark_rounds,
+        "benchmark_batch_sizes": args.benchmark_batch_sizes,
+        "top_k_values": args.top_k_values,
+    }
+    for key, value in list_options.items():
+        if value is not None:
+            updated[key] = parse_int_list(value)
+
+    if args.seed is not None:
+        updated["random_seed"] = int(args.seed)
+    return updated
 
 
 def main() -> None:
     args = build_parser().parse_args()
     project_root = Path(__file__).resolve().parents[1]
     sys.path.insert(0, str(project_root))
-    from src.evaluation.evaluator import Evaluator
+    import yaml
+
+    from src.config_validation import validate_config
     from src.utils.hf import apply_hf_environment
 
     config_path = (project_root / args.config).resolve()
 
     with config_path.open("r", encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
-    config = copy.deepcopy(config)
+    config = validate_config(apply_cli_overrides(config, args))
 
-    if args.simulation_name:
-        config["simulation_name"] = args.simulation_name
-    if args.num_rounds is not None:
-        config["num_rounds"] = int(args.num_rounds)
-    if args.evaluation_output_dir:
-        config["evaluation_output_dir"] = args.evaluation_output_dir
-    config["threshold_selection"] = args.threshold_selection
-    config["fpr_target"] = float(args.fpr_target)
-    config["benchmark_inference"] = bool(args.benchmark_inference)
-    config["benchmark_rounds"] = parse_int_list(args.benchmark_rounds)
-    config["benchmark_num_samples"] = int(args.benchmark_num_samples)
-    config["benchmark_warmup"] = int(args.benchmark_warmup)
-    config["benchmark_batch_sizes"] = parse_int_list(args.benchmark_batch_sizes)
-    if args.top_k_values:
-        config["top_k_values"] = parse_int_list(args.top_k_values)
-    if args.eval_batch_size is not None:
-        config["eval_batch_size"] = int(args.eval_batch_size)
-    if args.eval_torch_dtype is not None:
-        config["eval_torch_dtype"] = args.eval_torch_dtype
-    if args.eval_use_autocast:
-        config["eval_use_autocast"] = True
-    if args.calibration_num_samples is not None:
-        config["calibration_num_samples"] = int(args.calibration_num_samples)
+    if args.eval_samples_per_class is not None and args.eval_samples_per_class < 0:
+        raise ValueError("eval_samples_per_class must be non-negative.")
 
     os.chdir(project_root)
     apply_hf_environment(config)
-    set_seed(int(args.seed))
+    seed = int(config.get("random_seed", 42))
+    set_seed(seed)
+
+    from src.evaluation.evaluator import Evaluator
 
     print(f"Loaded config: {config_path}")
     print(f"Evaluating simulation: {config['simulation_name']}")
@@ -172,20 +206,22 @@ def main() -> None:
         print(f"Evaluation output dir: {config['evaluation_output_dir']}")
 
     evaluator = Evaluator(config)
-    if int(args.eval_samples_per_class) > 0:
+    if args.eval_samples_per_class is not None and args.eval_samples_per_class > 0:
+        import pandas as pd
+
         anomaly_df = evaluator.test_df[evaluator.test_df["Label"] == 1].copy()
         benign_df = evaluator.test_df[evaluator.test_df["Label"] == 0].copy()
         sample_size = min(
             len(anomaly_df),
             len(benign_df),
-            int(args.eval_samples_per_class),
+            args.eval_samples_per_class,
         )
         if sample_size > 0:
-            anomaly_df = anomaly_df.sample(n=sample_size, random_state=int(args.seed))
-            benign_df = benign_df.sample(n=sample_size, random_state=int(args.seed))
+            anomaly_df = anomaly_df.sample(n=sample_size, random_state=seed)
+            benign_df = benign_df.sample(n=sample_size, random_state=seed)
             evaluator.test_df = (
                 pd.concat([anomaly_df, benign_df], ignore_index=True)
-                .sample(frac=1.0, random_state=int(args.seed))
+                .sample(frac=1.0, random_state=seed)
                 .reset_index(drop=True)
             )
         print(f"Test distribution used: {evaluator.test_df['Label'].value_counts().to_dict()}")

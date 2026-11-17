@@ -1,0 +1,89 @@
+# Fast end-to-end validation profile. It is not a scientific result profile.
+simulation_name: "WiFi_CICIDS2018_smoke_seqcls_lora_r4"
+dataset_name: "wifi"
+description: "Small CPU-compatible smoke test for preprocessing, LoRA FL and evaluation."
+
+data_base_path: "./data/smoke/"
+results_path: "./results/"
+raw_csv_file: "Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv"
+raw_csv_sha256: "237e64312908aaa603f9ed4ff1181b2a3c255b3dd35ee20f37f3a64919f932cc"
+label_column: "Label"
+normal_label_values: ["Benign"]
+
+wifi_content_columns:
+  - "Protocol"
+  - "Flow Duration"
+  - "Tot Fwd Pkts"
+  - "Tot Bwd Pkts"
+  - "TotLen Fwd Pkts"
+  - "TotLen Bwd Pkts"
+  - "Flow Byts/s"
+  - "Flow Bytes/s"
+  - "Flow Pkts/s"
+  - "Flow IAT Mean"
+  - "Fwd IAT Mean"
+  - "Bwd IAT Mean"
+  - "Pkt Len Mean"
+  - "Pkt Len Var"
+  - "SYN Flag Cnt"
+  - "ACK Flag Cnt"
+  - "PSH Flag Cnt"
+
+training_task: "sequence_classification"
+num_labels: 2
+anomaly_label_id: 1
+wifi_split_strategy: "balanced_binary"
+balanced_anchor: "minority"
+balanced_class_cap: 100
+train_fraction_per_class: 0.8
+random_seed: 42
+test_balance: false
+raw_nrows: null
+calibration_benign_cap: 20
+
+model_name: "HuggingFaceTB/SmolLM-135M"
+hf_revision: "1d461723eec654e65efdc40cf49301c89c0c92f4"
+lora: true
+lora_rank: 4
+lora_alpha_multiplier: 2
+lora_dropout: 0.05
+
+use_parallel_training: false
+max_parallel_gpus: 1
+telemetry_enabled: true
+
+num_rounds: 1
+num_clients: 2
+client_frac: 1.0
+client_selection_strategy: "round_robin"
+data_distribution_strategy: "iid"
+use_weighted_aggregation: true
+
+# Two optimizer steps are enough to validate the complete execution path.
+max_steps: 2
+num_train_epochs: 1
+logging_steps: 1
+batch_size: 2
+dataloader_num_workers: 0
+dataloader_pin_memory: false
+dataloader_persistent_workers: false
+initial_lr: 0.001
+lr_scheduler_type: "constant"
+warmup_steps: 0
+train_torch_dtype: "float32"
+train_mixed_precision: "none"
+
+force_reprocess_data: true
+accuracy_method: "shifted"
+eval_batch_size: 4
+eval_use_autocast: false
+eval_torch_dtype: "float32"
+calibration_source: "calibration_benign"
+calibration_num_samples: 20
+hf_offline: true
+hf_local_files_only: true
+
+top_k_values: [1]
+threshold_selection: "fpr_target"
+fpr_target: 0.10
+f1_threshold_steps: 101

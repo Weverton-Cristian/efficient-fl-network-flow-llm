@@ -1,8 +1,8 @@
 # Perfil controlado usado nas comparações LoRA/QLoRA deste repositório.
-simulation_name: "WiFi_CICIDS2018_Tuesday_balanced_seqcls_1152k_5r_10c_200s_lora_r4_telemetry"
+simulation_name: "WiFi_CICIDS2018_Tuesday_balanced_seqcls_1152k_5r_10c_1e_lora_r4_telemetry"
 
 dataset_name: "wifi"
-description: "Controlled 5-round WiFi/CIC-IDS2018 federated sequence-classification run with 10 clients, LoRA rank 4 and resource telemetry."
+description: "Controlled 5-round WiFi/CIC-IDS2018 sequence-classification run with full client coverage, one local epoch, LoRA rank 4 and resource telemetry."
 
 data_base_path: "./data/"
 results_path: "./results/"
@@ -10,6 +10,7 @@ results_path: "./results/"
 # Raw dataset placement:
 #   data/wifi/raw/Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv
 raw_csv_file: "Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv"
+raw_csv_sha256: "7287a4d7740a1dddbf330ceb2beb6a4889d33ba63674558a68b5eb50d16711df"
 label_column: "Label"
 normal_label_values: ["Benign"]
 
@@ -61,8 +62,10 @@ test_balance: false
 # - 35k benign rows reserved from the benign surplus only
 raw_nrows: null
 calibration_benign_cap: 35000
+processed_required_files: ["train.csv", "test.csv", "calibration.csv"]
 
 model_name: "HuggingFaceTB/SmolLM-135M"
+hf_revision: "1d461723eec654e65efdc40cf49301c89c0c92f4"
 
 lora: true
 lora_rank: 4
@@ -78,19 +81,22 @@ telemetry_enabled: true
 num_rounds: 5
 num_clients: 10
 client_frac: 0.2
-client_selection_strategy: "uniform"
+client_selection_strategy: "round_robin"
 data_distribution_strategy: "iid"
+use_weighted_aggregation: true
 
 # Training policy for the balanced supervised experiment:
 # - 5 rounds and 10 clients define the controlled comparison run.
 # - With client_frac=0.2, 2 clients are selected in each round.
-# - 200 local steps gives each selected client a meaningfully stronger local update
-#   without forcing full local epochs over large shards.
-max_steps: 200
+# - round_robin covers all 10 clients exactly once over the 5 rounds.
+# - max_steps=-1 lets num_train_epochs control training. Every client therefore
+#   processes its complete local shard once, instead of exposing only 0.43% of
+#   the global training set across the entire experiment.
+max_steps: -1
 num_train_epochs: 1
 logging_steps: 500
 batch_size: 2
-dataloader_num_workers: 6
+dataloader_num_workers: 2
 dataloader_pin_memory: true
 dataloader_persistent_workers: true
 initial_lr: 0.001

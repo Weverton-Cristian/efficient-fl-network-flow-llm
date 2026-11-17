@@ -1,27 +1,34 @@
+import inspect
 import os
-import json
 import time
 from collections import Counter
 from dataclasses import dataclass
-import inspect
 from typing import Any
+
 import torch
+from datasets import load_from_disk
+from peft import PeftModel
 from transformers import (
-    AutoTokenizer,
     AutoModelForCausalLM,
     AutoModelForMaskedLM,
     AutoModelForSequenceClassification,
-    TrainingArguments,
-    Trainer,
+    AutoTokenizer,
     DataCollatorForLanguageModeling,
     DataCollatorWithPadding,
+    Trainer,
+    TrainingArguments,
 )
 from transformers.data.data_collator import pad_without_fast_tokenizer_warning
-from peft import PeftModel
-from datasets import load_from_disk
 
 from src.utils.hf import hf_from_pretrained_kwargs, hf_set_dtype_arg
 from src.utils.peft_utils import prepare_peft_model_for_mixed_precision
+
+
+def derive_client_seed(config: dict, round_num: int, client_id: int) -> int:
+    """Return the deterministic seed assigned to one client attempt."""
+
+    base_seed = int(config.get("random_seed", 42))
+    return base_seed + (int(round_num) * 1000) + int(client_id)
 
 
 @dataclass
@@ -64,7 +71,9 @@ class FedProxTrainer(Trainer):
     def __init__(self, global_state_dict=None, fedprox_mu=0.01, **kwargs):
         super().__init__(**kwargs)
         self.global_state_dict = global_state_dict
-        self.fedprox_mu = fedprox_mu
+        self.fedprox_mu = float(fedprox_mu)
+        if self.fedprox_mu < 0:
+            raise ValueError("fedprox_mu must be non-negative")
 
     def compute_loss(self, model, inputs, return_outputs=False, **kwargs):
         """
@@ -103,6 +112,15 @@ class ClientTrainer:
         self.training_task = str(
             config.get("training_task", "causal_lm")
         ).strip().lower()
+        if self.training_task not in {
+            "causal_lm",
+            "masked_lm",
+            "sequence_classification",
+        }:
+            raise ValueError(
+                "Unsupported training_task. Use causal_lm, masked_lm or "
+                "sequence_classification."
+            )
         self.last_training_metrics = {}
 
     def _telemetry_synchronize_cuda(self):
@@ -159,6 +177,23 @@ class ClientTrainer:
         target_dtype = self._resolve_train_model_dtype()
         prepare_peft_model_for_mixed_precision(model, target_dtype)
 
+    def _resolve_model_load_dtype(self):
+        """Keep FP32 master weights for full fine-tuning under AMP."""
+
+        target_dtype = self._resolve_train_model_dtype()
+        use_fp16, use_bf16 = self._resolve_trainer_precision_flags()
+        if not self.use_lora and (use_fp16 or use_bf16):
+            return torch.float32
+        return target_dtype
+
+    def _resolve_optimizer(self) -> str:
+        configured = self.config.get("trainer_optim")
+        if configured:
+            return str(configured)
+        if not torch.cuda.is_available():
+            return "adamw_torch"
+        return "paged_adamw_8bit"
+
     def _validate_trainable_param_dtypes(self, model, *, use_fp16: bool, use_bf16: bool):
         trainable = [
             (name, param)
@@ -174,7 +209,7 @@ class ClientTrainer:
         counts = Counter(str(param.dtype) for _, param in trainable)
         print(f"  Trainable dtype summary: {dict(counts)}")
 
-        if use_fp16 or use_bf16:
+        if (use_fp16 or use_bf16) and self.use_lora:
             offenders = [
                 (name, str(param.dtype))
                 for name, param in trainable
@@ -188,11 +223,24 @@ class ClientTrainer:
                     f"must be float32, but found {len(offenders)} offending tensors. "
                     f"Examples: {sample}"
                 )
+        elif use_fp16 or use_bf16:
+            offenders = [
+                (name, str(param.dtype))
+                for name, param in trainable
+                if param.dtype != torch.float32
+            ]
+            if offenders:
+                sample = ", ".join(f"{name}={dtype}" for name, dtype in offenders[:5])
+                raise RuntimeError(
+                    "Invalid mixed-precision full fine-tuning setup: model master "
+                    "weights must be float32 when Trainer AMP is enabled. "
+                    f"Found {len(offenders)} offending tensors. Examples: {sample}"
+                )
 
     def _load_model_for_training(self, round_num):
         """Loads the global model from the previous round and prepares it for training."""
         hf_kwargs = hf_from_pretrained_kwargs(self.config)
-        train_dtype = self._resolve_train_model_dtype()
+        train_dtype = self._resolve_model_load_dtype()
         hf_kwargs = hf_set_dtype_arg(hf_kwargs, train_dtype)
         model_path = os.path.join(
             self.config["results_path"],
@@ -221,7 +269,7 @@ class ClientTrainer:
                     num_labels=int(self.config.get("num_labels", 2)),
                     **hf_kwargs,
                 )
-        elif "bert" in self.model_name.lower():
+        elif self.training_task == "masked_lm":
             if self.use_lora:
                 model = AutoModelForMaskedLM.from_pretrained(
                     self.model_name, **hf_kwargs
@@ -232,7 +280,7 @@ class ClientTrainer:
                 self._prepare_peft_model_for_mixed_precision_training(model)
             else:
                 model = AutoModelForMaskedLM.from_pretrained(model_path, **hf_kwargs)
-        else:
+        else:  # causal_lm
             if self.use_lora:
                 extra_kwargs = {}
                 if legacy_4bit:
@@ -267,6 +315,7 @@ class ClientTrainer:
         print(
             f"--- Starting training for Client {self.client_id} in Round {round_num} ---"
         )
+        training_seed = derive_client_seed(self.config, round_num, self.client_id)
         self.last_training_metrics = {
             "learning_rate": float(learning_rate),
         }
@@ -308,10 +357,12 @@ class ClientTrainer:
             del model
             torch.cuda.empty_cache()
             return None
-        client_dataset = client_dataset.shuffle(seed=round_num)
+        client_dataset = client_dataset.shuffle(seed=training_seed)
 
         # 2. Capture global model state for FedProx (before training)
-        fedprox_mu = self.config.get("fedprox_mu", 0.0)
+        fedprox_mu = float(self.config.get("fedprox_mu", 0.0))
+        if fedprox_mu < 0:
+            raise ValueError("fedprox_mu must be non-negative")
         global_state_dict = None
         if fedprox_mu > 0:
             # Clone the global model parameters (only trainable ones for efficiency)
@@ -337,6 +388,7 @@ class ClientTrainer:
         warmup_steps = self.config.get("warmup_steps")
         warmup_ratio = self.config.get("warmup_ratio")
         use_fp16, use_bf16 = self._resolve_trainer_precision_flags()
+        optimizer_name = self._resolve_optimizer()
         self._validate_trainable_param_dtypes(
             model, use_fp16=use_fp16, use_bf16=use_bf16
         )
@@ -361,6 +413,13 @@ class ClientTrainer:
                 kwargs["warmup_ratio"] = float(warmup_ratio)
             return kwargs
 
+        def _maybe_set_seed_args(kwargs):
+            if "seed" in ta_params:
+                kwargs["seed"] = training_seed
+            if "data_seed" in ta_params:
+                kwargs["data_seed"] = training_seed
+            return kwargs
+
         if legacy_training_args:
             # transformers renamed evaluation_strategy -> eval_strategy (>=4.57)
             eval_key = (
@@ -378,7 +437,7 @@ class ClientTrainer:
                 "save_steps": 1000,
                 "fp16": use_fp16,
                 "bf16": use_bf16,
-                "optim": "paged_adamw_8bit",
+                "optim": optimizer_name,
                 "per_device_train_batch_size": self.config["batch_size"],
                 "gradient_accumulation_steps": self.config.get(
                     "gradient_accumulation_steps", 1
@@ -398,6 +457,7 @@ class ClientTrainer:
                 ta_kwargs[eval_key] = "no"
             ta_kwargs = _maybe_set_warmup_args(ta_kwargs)
             ta_kwargs = _maybe_set_dataloader_args(ta_kwargs)
+            ta_kwargs = _maybe_set_seed_args(ta_kwargs)
             training_args = TrainingArguments(**ta_kwargs)
         else:
             ta_kwargs = {
@@ -411,7 +471,7 @@ class ClientTrainer:
                 "weight_decay": 0.01,
                 "fp16": use_fp16,
                 "bf16": use_bf16,
-                "optim": "paged_adamw_8bit",
+                "optim": optimizer_name,
                 "per_device_train_batch_size": self.config["batch_size"],
                 "gradient_accumulation_steps": self.config.get(
                     "gradient_accumulation_steps", 1
@@ -429,9 +489,8 @@ class ClientTrainer:
                 ta_kwargs["max_steps"] = -1
             ta_kwargs = _maybe_set_warmup_args(ta_kwargs)
             ta_kwargs = _maybe_set_dataloader_args(ta_kwargs)
-            training_args = TrainingArguments(
-                **ta_kwargs
-            )
+            ta_kwargs = _maybe_set_seed_args(ta_kwargs)
+            training_args = TrainingArguments(**ta_kwargs)
 
         legacy_eval_enabled = False
         if legacy_training_args:
@@ -482,7 +541,7 @@ class ClientTrainer:
                 )
             else:
                 trainer = Trainer(**trainer_kwargs)
-        elif "bert" in self.model_name.lower():
+        elif self.training_task == "masked_lm":
             tokenizer = AutoTokenizer.from_pretrained(
                 self.model_name, **hf_from_pretrained_kwargs(self.config)
             )
@@ -505,7 +564,7 @@ class ClientTrainer:
                 )
             else:
                 trainer = Trainer(**trainer_kwargs)
-        else:
+        else:  # causal_lm
             tokenizer = AutoTokenizer.from_pretrained(
                 self.model_name, **hf_from_pretrained_kwargs(self.config)
             )
@@ -606,7 +665,8 @@ class ClientTrainer:
             else:
                 # For full fine-tuning, return the entire state dict on CPU
                 cpu_adapters = {
-                    name: param.to("cpu") for name, param in model.state_dict().items()
+                    name: param.detach().to("cpu").clone()
+                    for name, param in model.state_dict().items()
                 }
         finally:
             self._telemetry_synchronize_cuda()

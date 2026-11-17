@@ -11,16 +11,18 @@ def apply_hf_environment(config: dict[str, Any]) -> None:
     This does not download anything; it only configures behavior.
     """
     offline = bool(config.get("hf_offline", False))
-    if offline:
-        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        os.environ.setdefault("HF_DATASETS_OFFLINE", "1")
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    # The resolved experiment configuration is authoritative.  Assigning an
+    # explicit false value also makes repeated in-process evaluations predictable.
+    value = "1" if offline else "0"
+    os.environ["TRANSFORMERS_OFFLINE"] = value
+    os.environ["HF_DATASETS_OFFLINE"] = value
+    os.environ["HF_HUB_OFFLINE"] = value
 
     # Optional: user-provided cache dir. Prefer passing cache_dir to from_pretrained,
     # but also allow setting HF_HOME to consolidate caches across tools.
     cache_dir = config.get("hf_cache_dir")
     if cache_dir:
-        os.environ.setdefault("HF_HOME", str(cache_dir))
+        os.environ["HF_HOME"] = str(cache_dir)
 
 
 def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
@@ -31,6 +33,7 @@ def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
       - hf_cache_dir: str | None
       - hf_local_files_only: bool | None
       - hf_offline: bool (implies local_files_only)
+      - hf_revision: immutable model/tokenizer revision | None
     """
     offline = bool(config.get("hf_offline", False))
     local_only = config.get("hf_local_files_only")
@@ -43,6 +46,9 @@ def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
     cache_dir = config.get("hf_cache_dir")
     if cache_dir:
         out["cache_dir"] = str(cache_dir)
+    revision = config.get("hf_revision")
+    if revision:
+        out["revision"] = str(revision)
     return out
 
 

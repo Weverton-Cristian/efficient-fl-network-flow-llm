@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-
 # Keep these standard-library persistence tests independent of the ML runtime.
 _missing = object()
 _blocked_modules = ("torch", "pynvml")

@@ -1,5 +1,6 @@
-from abc import ABC, abstractmethod
 import os
+from abc import ABC, abstractmethod
+
 
 class BaseProcessor(ABC):
     """
@@ -46,19 +47,39 @@ class BaseProcessor(ABC):
         print(f"--- Starting data processing for dataset: {self.dataset_name} ---")
         required = self.config.get("processed_required_files", ["train.csv", "test.csv"])
         required_paths = [os.path.join(self.processed_path, f) for f in required]
-        missing_required = any(not os.path.exists(p) for p in required_paths)
+        processed_cache_valid = self._is_processed_cache_valid(required_paths)
 
-        if self.config.get('force_reprocess_data', False) or missing_required:
+        force = bool(self.config.get('force_reprocess_data', False))
+        if force or not processed_cache_valid:
             print("Step 1: Creating sessions...")
             self.create_sessions()
             print("Step 2: Sanitizing data...")
             self.preprocess_and_sanitize()
+            self._mark_processed_cache_complete()
         else:
-            print("Skipping session creation and sanitization as processed files already exist.")
+            print(
+                "Skipping session creation and sanitization because the processed "
+                "cache manifest matches the current input and configuration."
+            )
 
-        if self.config.get('force_reprocess_data', False) or not os.path.exists(self.tokenized_path):
+        if force or not self._is_tokenized_cache_valid():
             print("Step 3: Tokenizing dataset...")
             self.tokenize_dataset()
         else:
-            print("Skipping tokenization as tokenized dataset already exists.")
+            print(
+                "Skipping tokenization because the tokenized cache is complete and "
+                "matches the current preprocessing/tokenizer fingerprint."
+            )
         print("--- Data processing complete. ---")
+
+    def _is_processed_cache_valid(self, required_paths):
+        """Hook for processors with content-aware cache validation."""
+        return all(os.path.isfile(path) for path in required_paths)
+
+    def _mark_processed_cache_complete(self):
+        """Hook called only after session creation and sanitization succeed."""
+        return None
+
+    def _is_tokenized_cache_valid(self):
+        """Hook for processors with a tokenized-dataset completion marker."""
+        return os.path.isdir(self.tokenized_path)

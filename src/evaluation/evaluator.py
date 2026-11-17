@@ -1,19 +1,18 @@
 import os
-from contextlib import nullcontext
-import pandas as pd
-import numpy as np
-import torch
+import re
 import time
-from transformers import (
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    AutoModelForSequenceClassification,
-)
+from contextlib import nullcontext
+
+import numpy as np
+import pandas as pd
+import torch
 from peft import PeftModel
 from sklearn.metrics import f1_score, precision_score, recall_score
-import warnings
-
-warnings.filterwarnings("ignore")
+from transformers import (
+    AutoModelForCausalLM,
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+)
 
 from src.utils.hf import hf_from_pretrained_kwargs, hf_set_dtype_arg
 from src.utils.peft_utils import install_modules_to_save_dtype_bridges
@@ -26,6 +25,7 @@ class Evaluator:
 
     def __init__(self, config):
         self.config = config
+        self._validate_evaluation_config()
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.results_dir = os.path.join(
             config["results_path"], config["simulation_name"]
@@ -34,8 +34,65 @@ class Evaluator:
         os.makedirs(self.output_dir, exist_ok=True)
         self.test_df = self._load_test_data()
 
+    def _validate_evaluation_config(self) -> None:
+        """Reject values that would otherwise select a silent fallback path."""
+        self._get_threshold_mode()
+
+        source = str(self.config.get("calibration_source", "train_benign")).strip().lower()
+        allowed_sources = {"train_benign", "calibration_benign", "test_benign"}
+        if source not in allowed_sources:
+            raise ValueError(
+                "calibration_source must be one of "
+                f"{sorted(allowed_sources)}, got {source!r}."
+            )
+
+        try:
+            fpr_target = float(self.config.get("fpr_target", 0.01))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("fpr_target must be a number in [0, 1].") from exc
+        if not np.isfinite(fpr_target) or not 0.0 <= fpr_target <= 1.0:
+            raise ValueError(f"fpr_target must be in [0, 1], got {fpr_target!r}.")
+
+        temporal_mode = str(self.config.get("temporal_eval_mode", "flow")).strip().lower()
+        if temporal_mode not in {"flow", "window"}:
+            raise ValueError(
+                "temporal_eval_mode must be 'flow' or 'window', "
+                f"got {temporal_mode!r}."
+            )
+        temporal_agg = str(self.config.get("temporal_window_agg", "mean")).strip().lower()
+        allowed_aggs = {"mean", "max", "min", "p90", "p10", "p25"}
+        if temporal_agg not in allowed_aggs:
+            raise ValueError(
+                f"temporal_window_agg must be one of {sorted(allowed_aggs)}, "
+                f"got {temporal_agg!r}."
+            )
+
+        dtype_name = self._eval_dtype_name()
+        allowed_dtypes = {
+            "", "auto", "float16", "fp16", "half", "bfloat16", "bf16",
+            "float32", "fp32", "float",
+        }
+        if dtype_name not in allowed_dtypes:
+            raise ValueError(
+                "eval_torch_dtype must be auto, float16, bfloat16 or float32, "
+                f"got {dtype_name!r}."
+            )
+        if not isinstance(self.config.get("eval_use_autocast", True), bool):
+            raise ValueError("eval_use_autocast must be a boolean.")
+
+        run_name = self._evaluation_run_name()
+        if run_name and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", run_name):
+            raise ValueError(
+                "evaluation_run_name must contain only letters, numbers, '.', '_' or '-' "
+                "and must start with a letter or number."
+            )
+
     def _get_training_task(self) -> str:
         return str(self.config.get("training_task", "causal_lm")).strip().lower()
+
+    def _evaluation_run_name(self) -> str:
+        value = self.config.get("evaluation_run_name")
+        return "" if value is None else str(value).strip()
 
     def _is_sequence_classification(self) -> bool:
         return self._get_training_task() == "sequence_classification"
@@ -63,12 +120,12 @@ class Evaluator:
     def _load_model_from_path(self, model_path: str):
         eval_model_kwargs = self._eval_model_load_kwargs()
         if self._is_sequence_classification():
-            base_model = AutoModelForSequenceClassification.from_pretrained(
-                self.config["model_name"],
-                num_labels=int(self.config.get("num_labels", 2)),
-                **eval_model_kwargs,
-            )
             if self.config["lora"]:
+                base_model = AutoModelForSequenceClassification.from_pretrained(
+                    self.config["model_name"],
+                    num_labels=int(self.config.get("num_labels", 2)),
+                    **eval_model_kwargs,
+                )
                 model = PeftModel.from_pretrained(base_model, model_path)
                 install_modules_to_save_dtype_bridges(model)
             else:
@@ -78,10 +135,10 @@ class Evaluator:
                     **eval_model_kwargs,
                 )
         else:
-            base_model = AutoModelForCausalLM.from_pretrained(
-                self.config["model_name"], **eval_model_kwargs
-            )
             if self.config["lora"]:
+                base_model = AutoModelForCausalLM.from_pretrained(
+                    self.config["model_name"], **eval_model_kwargs
+                )
                 model = PeftModel.from_pretrained(base_model, model_path)
                 install_modules_to_save_dtype_bridges(model)
             else:
@@ -102,7 +159,11 @@ class Evaluator:
         when not using the oracle `f1_max` selection.
         """
         threshold_mode = self._get_threshold_mode()
-        suffix = "" if threshold_mode == "f1_max" else f"_{threshold_mode}"
+        suffix_parts = [] if threshold_mode == "f1_max" else [threshold_mode]
+        run_name = self._evaluation_run_name()
+        if run_name:
+            suffix_parts.append(run_name)
+        suffix = f"_{'_'.join(suffix_parts)}" if suffix_parts else ""
         return os.path.join(self.output_dir, f"{basename}{suffix}.csv")
 
     def _get_threshold_mode(self) -> str:
@@ -115,12 +176,21 @@ class Evaluator:
         Backward-compatible alias:
           - threshold_strategy
         """
-        return str(
-            self.config.get(
-                "threshold_selection",
-                self.config.get("threshold_strategy", "f1_max"),
+        preferred = self.config.get("threshold_selection")
+        legacy = self.config.get("threshold_strategy")
+        if preferred is not None and legacy is not None and str(preferred).strip().lower() != str(
+            legacy
+        ).strip().lower():
+            raise ValueError(
+                "threshold_selection and deprecated threshold_strategy disagree."
             )
-        ).lower()
+        mode = str(preferred if preferred is not None else legacy or "f1_max").strip().lower()
+        if mode not in {"fpr_target", "f1_max"}:
+            raise ValueError(
+                "threshold_selection must be 'fpr_target' or 'f1_max', "
+                f"got {mode!r}."
+            )
+        return mode
 
     def _load_test_data(self):
         """Loads and prepares the test dataset."""
@@ -131,12 +201,46 @@ class Evaluator:
             "test.csv",
         )
         df = pd.read_csv(test_path)
-        # Optional: Balance the test set for more stable metrics
-        # df = pd.concat([
-        #     df[df['Label'] == 1].head(1000),
-        #     df[df['Label'] == 0].head(1000)
-        # ]).sample(frac=1).reset_index(drop=True)
+        missing = {"Content", "Label"}.difference(df.columns)
+        if missing:
+            raise ValueError(
+                f"Test dataset {test_path} is missing required columns: {sorted(missing)}."
+            )
+        if df.empty:
+            raise ValueError(f"Test dataset is empty: {test_path}")
+        df["Label"] = self._validate_binary_labels(
+            df["Label"].values, context="test dataset"
+        )
         return df
+
+    @staticmethod
+    def _validate_binary_labels(labels, *, context: str) -> np.ndarray:
+        """Return numeric binary labels, rejecting missing and unexpected values."""
+        try:
+            numeric = np.asarray(labels, dtype=np.float64)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{context} labels must be numeric 0/1 values.") from exc
+        if numeric.size == 0:
+            raise ValueError(f"{context} must contain at least one row.")
+        if not np.all(np.isfinite(numeric)) or not np.all(np.isin(numeric, (0.0, 1.0))):
+            raise ValueError(f"{context} labels must contain only finite 0/1 values.")
+        return numeric.astype(np.int8)
+
+    @classmethod
+    def _benign_calibration_mask(cls, labels, *, source: str) -> np.ndarray:
+        """Validate calibration labels and select the benign population."""
+        numeric = cls._validate_binary_labels(labels, context=f"calibration source {source!r}")
+        if source == "calibration_benign" and np.any(numeric != 0):
+            raise ValueError(
+                "calibration_benign must contain benign rows only (Label == 0). "
+                "Re-run preprocessing instead of calibrating on contaminated data."
+            )
+        mask = numeric == 0
+        if not np.any(mask):
+            raise ValueError(
+                f"Calibration source {source!r} contains no benign rows (Label == 0)."
+            )
+        return mask
 
     def _parse_timestamps(self, series: pd.Series) -> pd.Series:
         """
@@ -165,16 +269,20 @@ class Evaluator:
 
         calibration_source:
           - "train_benign": uses processed/train.csv filtered to Label==0
-          - "calibration_benign": uses processed/calibration.csv filtered to Label==0 (recommended)
-          - "test_benign":  uses processed/test.csv filtered to Label==0 (not recommended for strict evaluation)
+          - "calibration_benign": uses processed/calibration.csv (recommended)
+          - "test_benign": uses processed/test.csv filtered to Label==0
         """
-        source = self.config.get("calibration_source", "train_benign")
-        if source == "train_benign":
-            split = "train"
-        elif source == "calibration_benign":
-            split = "calibration"
-        else:
-            split = "test"
+        source = str(self.config.get("calibration_source", "train_benign")).strip().lower()
+        split_by_source = {
+            "train_benign": "train",
+            "calibration_benign": "calibration",
+            "test_benign": "test",
+        }
+        if source not in split_by_source:
+            raise ValueError(
+                "calibration_source must be train_benign, calibration_benign or test_benign."
+            )
+        split = split_by_source[source]
         path = os.path.join(
             self.config["data_base_path"],
             self.config["dataset_name"],
@@ -187,12 +295,26 @@ class Evaluator:
                 "Re-run preprocessing with calibration enabled in the WiFi split config."
             )
         df = pd.read_csv(path)
-        if "Label" in df.columns:
-            df = df[df["Label"] == 0].copy()
+        missing = {"Content", "Label"}.difference(df.columns)
+        if missing:
+            raise ValueError(
+                f"Calibration dataset {path} is missing required columns: {sorted(missing)}."
+            )
+        df["Label"] = self._validate_binary_labels(
+            df["Label"].values, context=f"calibration source {source!r}"
+        )
+        benign_mask = self._benign_calibration_mask(df["Label"].values, source=source)
+        df = df.loc[benign_mask].copy()
+        if df.empty or not bool((df["Label"] == 0).all()):
+            raise ValueError(f"Calibration source {source!r} is not a non-empty benign set.")
 
         n = int(self.config.get("calibration_num_samples", 2000))
+        if n <= 0:
+            raise ValueError("calibration_num_samples must be a positive integer.")
         if n > 0 and len(df) > n:
-            df = df.sample(n=n, random_state=0).reset_index(drop=True)
+            df = df.sample(
+                n=n, random_state=int(self.config.get("random_seed", 42))
+            ).reset_index(drop=True)
         else:
             df = df.reset_index(drop=True)
         return df
@@ -201,15 +323,35 @@ class Evaluator:
         """Helper function: checks if target_token is in the top-k predictions."""
         return target_token in top_k_preds
 
+    def _eval_dtype_name(self) -> str:
+        return str(self.config.get("eval_torch_dtype", "auto")).strip().lower()
+
     def _eval_model_load_kwargs(self):
         kwargs = hf_from_pretrained_kwargs(self.config)
-        dtype_name = str(self.config.get("eval_torch_dtype", "")).lower().strip()
-        if torch.cuda.is_available():
-            if dtype_name in ("float16", "fp16", "half"):
-                kwargs = hf_set_dtype_arg(kwargs, torch.float16)
-            elif dtype_name in ("bfloat16", "bf16"):
-                kwargs = hf_set_dtype_arg(kwargs, torch.bfloat16)
+        dtype_name = self._eval_dtype_name()
+        if dtype_name in ("float16", "fp16", "half"):
+            kwargs = hf_set_dtype_arg(kwargs, torch.float16)
+        elif dtype_name in ("bfloat16", "bf16"):
+            kwargs = hf_set_dtype_arg(kwargs, torch.bfloat16)
+        elif dtype_name in ("float32", "fp32", "float"):
+            kwargs = hf_set_dtype_arg(kwargs, torch.float32)
         return kwargs
+
+    def _autocast_context(self):
+        """Return CUDA autocast only when explicitly compatible with eval dtype."""
+        if not self.config.get("eval_use_autocast", True) or not torch.cuda.is_available():
+            return nullcontext()
+
+        dtype_name = self._eval_dtype_name()
+        if dtype_name in ("float32", "fp32", "float"):
+            return nullcontext()
+        if dtype_name in ("bfloat16", "bf16"):
+            dtype = torch.bfloat16
+        elif dtype_name in ("", "auto", "float16", "fp16", "half"):
+            dtype = torch.float16
+        else:
+            raise ValueError(f"Unsupported eval_torch_dtype for autocast: {dtype_name!r}.")
+        return torch.autocast(device_type="cuda", dtype=dtype)
 
     def _calculate_top_k_accuracy_for_texts(
         self, model, tokenizer, texts, *, progress_label=""
@@ -233,8 +375,6 @@ class Evaluator:
         max_len = int(
             self.config.get("eval_max_length", self.config.get("max_length", 1024))
         )
-        use_autocast = bool(self.config.get("eval_use_autocast", True))
-
         total_texts = len(texts)
         with torch.no_grad():
             for start in range(0, total_texts, batch_size):
@@ -260,20 +400,7 @@ class Evaluator:
                     torch.ones_like(input_ids, device=input_ids.device),
                 )
 
-                if torch.cuda.is_available() and use_autocast:
-                    autocast_dtype = (
-                        torch.bfloat16
-                        if str(self.config.get("eval_torch_dtype", "")).lower().strip()
-                        in ("bfloat16", "bf16")
-                        else torch.float16
-                    )
-                    autocast_ctx = torch.autocast(
-                        device_type="cuda", dtype=autocast_dtype
-                    )
-                else:
-                    autocast_ctx = nullcontext()
-
-                with autocast_ctx:
+                with self._autocast_context():
                     outputs = model(**inputs)
                 logits = outputs.logits
 
@@ -290,8 +417,8 @@ class Evaluator:
 
                 if method in ("original", "legacy_flat"):
                     # "original": project/paper behavior (position-by-position).
-                    # "legacy_flat": matches legado/federated_evaluation.py (membership check against the
-                    # whole top_k[0] matrix, i.e., flattened over seq_len x k).
+                    # "legacy_flat": matches legado/federated_evaluation.py by
+                    # checking membership in the flattened seq_len x k matrix.
                     for k in self.config["top_k_values"]:
                         top_k_preds_indices = torch.topk(logits, k, dim=-1).indices
 
@@ -372,24 +499,39 @@ class Evaluator:
 
     def _select_threshold_fpr_target(self, benign_scores):
         target = float(self.config.get("fpr_target", 0.01))
-        target = min(max(target, 0.0), 1.0)
+        if not np.isfinite(target) or not 0.0 <= target <= 1.0:
+            raise ValueError(f"fpr_target must be in [0, 1], got {target!r}.")
         scores = np.asarray(benign_scores, dtype=np.float64)
-        scores = scores[np.isfinite(scores)]
-        if len(scores) == 0:
-            return 0.0
+        if scores.size == 0:
+            raise ValueError("Cannot select an FPR threshold from an empty calibration set.")
+        if not np.all(np.isfinite(scores)):
+            raise ValueError("Calibration scores must all be finite.")
+        if np.any((scores < 0.0) | (scores > 1.0)):
+            raise ValueError("Calibration scores must be probabilities/accuracies in [0, 1].")
+
+        # Select at most floor(target * n) benign positives.  Using empirical
+        # order statistics avoids quantile interpolation and handles ties
+        # conservatively, which matters for reduced-precision scores.
+        allowed_positives = int(np.floor(target * scores.size))
 
         if self._score_descending_is_anomaly():
-            # Want P(score >= th) ~= target for benign-only calibration set.
-            threshold = float(np.quantile(scores, 1.0 - target))
-            if threshold <= 0.0:
-                positive_scores = scores[scores > 0.0]
-                if positive_scores.size:
-                    # Keep the operational rule numerically valid even when
-                    # reduced-precision inference collapses the quantile to zero.
-                    return float(np.min(positive_scores))
+            if allowed_positives <= 0:
+                return float(np.nextafter(np.max(scores), np.inf))
+            if allowed_positives >= scores.size:
+                return float(np.min(scores))
+            ordered = np.sort(scores)[::-1]
+            threshold = float(ordered[allowed_positives - 1])
+            if int(np.count_nonzero(scores >= threshold)) > allowed_positives:
+                threshold = float(np.nextafter(threshold, np.inf))
             return threshold
-        # Want P(score < th) ~= target for benign-only calibration set.
-        return float(np.quantile(scores, target))
+
+        if allowed_positives <= 0:
+            return float(np.min(scores))
+        if allowed_positives >= scores.size:
+            return float(np.nextafter(np.max(scores), np.inf))
+        # Anomaly rule is score < threshold, so index `allowed_positives`
+        # admits no more than the requested number even when values are tied.
+        return float(np.sort(scores)[allowed_positives])
 
     def _benchmark_scores_from_outputs(
         self, outputs, input_ids, attention_mask, benchmark_k: int
@@ -442,21 +584,27 @@ class Evaluator:
 
     def _benchmark_inference(self, model, tokenizer, texts, *, round_num):
         if not texts:
-            return None
+            raise ValueError("Inference benchmark requires at least one text sample.")
 
         warmup = int(self.config.get("benchmark_warmup", 10))
+        if warmup < 0:
+            raise ValueError("benchmark_warmup must be non-negative.")
+        if warmup >= len(texts):
+            raise ValueError(
+                "benchmark_warmup must be smaller than the number of benchmark "
+                f"samples ({len(texts)}), got {warmup}."
+            )
         max_len = int(
             self.config.get("eval_max_length", self.config.get("max_length", 1024))
         )
         configured_batch_sizes = self.config.get("benchmark_batch_sizes")
         if configured_batch_sizes:
-            batch_sizes = sorted(
-                {
-                    max(1, int(batch_size))
-                    for batch_size in configured_batch_sizes
-                    if int(batch_size) > 0
-                }
-            )
+            try:
+                batch_sizes = sorted({int(batch_size) for batch_size in configured_batch_sizes})
+            except (TypeError, ValueError) as exc:
+                raise ValueError("benchmark_batch_sizes must contain positive integers.") from exc
+            if not batch_sizes or any(batch_size <= 0 for batch_size in batch_sizes):
+                raise ValueError("benchmark_batch_sizes must contain positive integers.")
         else:
             batch_sizes = sorted(
                 {
@@ -467,7 +615,6 @@ class Evaluator:
 
         benchmark_threshold = float(self.config.get("benchmark_threshold", 0.5))
         benchmark_k = int(self.config.get("benchmark_k", self.config["top_k_values"][0]))
-        use_autocast = bool(self.config.get("eval_use_autocast", True))
         timed_texts = [str(text) for text in texts[warmup:]]
         warmup_texts = [str(text) for text in texts[:warmup]]
         all_results = []
@@ -496,20 +643,7 @@ class Evaluator:
                         max_length=max_len,
                     )
                     inputs = {k: v.to(self.device) for k, v in inputs.items()}
-                    if torch.cuda.is_available() and use_autocast:
-                        autocast_dtype = (
-                            torch.bfloat16
-                            if str(self.config.get("eval_torch_dtype", "")).lower().strip()
-                            in ("bfloat16", "bf16")
-                            else torch.float16
-                        )
-                        autocast_ctx = torch.autocast(
-                            device_type="cuda", dtype=autocast_dtype
-                        )
-                    else:
-                        autocast_ctx = nullcontext()
-
-                    with autocast_ctx:
+                    with self._autocast_context():
                         _ = model(**inputs)
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
@@ -532,20 +666,7 @@ class Evaluator:
                         torch.cuda.synchronize()
                     start_forward = time.perf_counter()
 
-                    if torch.cuda.is_available() and use_autocast:
-                        autocast_dtype = (
-                            torch.bfloat16
-                            if str(self.config.get("eval_torch_dtype", "")).lower().strip()
-                            in ("bfloat16", "bf16")
-                            else torch.float16
-                        )
-                        autocast_ctx = torch.autocast(
-                            device_type="cuda", dtype=autocast_dtype
-                        )
-                    else:
-                        autocast_ctx = nullcontext()
-
-                    with autocast_ctx:
+                    with self._autocast_context():
                         outputs = model(**inputs)
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
@@ -648,7 +769,7 @@ class Evaluator:
         attacked_devices = 0
 
         # Métricas por dispositivo (Src IP)
-        for device_id, group in df.groupby("Src IP"):
+        for _device_id, group in df.groupby("Src IP"):
             group = group.sort_values("Timestamp_parsed")
             if (group["Label"] == 1).any():
                 attacked_devices += 1
@@ -658,6 +779,7 @@ class Evaluator:
                 detections = group[
                     (group["Timestamp_parsed"] >= attack_start_time)
                     & (group["pred"] == 1)
+                    & (group["Label"] == 1)
                 ]
                 if not detections.empty:
                     first_detection_time = detections["Timestamp_parsed"].min()
@@ -724,7 +846,9 @@ class Evaluator:
             return float(np.quantile(series.values, 0.10))
         if agg == "p25":
             return float(np.quantile(series.values, 0.25))
-        return float(series.mean())
+        if agg == "mean":
+            return float(series.mean())
+        raise ValueError(f"Unsupported temporal_window_agg: {agg!r}.")
 
     def _build_windowed_df(self, base_df, score_series):
         """
@@ -735,10 +859,19 @@ class Evaluator:
         """
         window_seconds = int(self.config.get("temporal_window_seconds", 30))
         if window_seconds <= 0:
-            return None
+            raise ValueError("temporal_window_seconds must be a positive integer.")
+
+        missing = {"Timestamp", "Src IP", "Label"}.difference(base_df.columns)
+        if missing:
+            raise ValueError(
+                "Windowed temporal evaluation requires columns "
+                f"Timestamp, Src IP and Label; missing {sorted(missing)}."
+            )
+        if len(base_df) != len(score_series):
+            raise ValueError("Temporal score count does not match the source dataframe.")
 
         df = base_df[["Timestamp", "Src IP", "Label"]].copy()
-        df["score"] = score_series.values
+        df["score"] = score_series.values if hasattr(score_series, "values") else score_series
         df["Timestamp_parsed"] = self._parse_timestamps(df["Timestamp"])
         df = df.dropna(subset=["Timestamp_parsed"])
 
@@ -759,14 +892,6 @@ class Evaluator:
         and saves results.
         """
         print("--- Starting Evaluation ---")
-        tokenizer = self._build_tokenizer()
-        self._cached_tokenizer_pad_id = tokenizer.pad_token_id
-
-        all_f1_results = []
-        all_temporal_results = []
-        all_bench_results = []
-        print(f"Evaluating {self.config['num_rounds']} rounds...")
-
         rounds = list(range(1, int(self.config["num_rounds"]) + 1))
         if self.config.get("include_round_0", False):
             rounds = [0] + rounds
@@ -776,23 +901,61 @@ class Evaluator:
             for r in self.config.get("benchmark_rounds", []):
                 try:
                     benchmark_rounds.add(int(r))
-                except Exception:
-                    continue
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid benchmark round: {r!r}.") from exc
+            if not benchmark_rounds:
+                raise ValueError(
+                    "benchmark_inference=true requires at least one benchmark_rounds entry."
+                )
             if benchmark_rounds:
                 rounds = sorted(set(rounds).union(benchmark_rounds))
 
-        for round_num in rounds:
-            print(f"\n--- Evaluating Round {round_num} ---")
-            model_path = os.path.join(
+        model_paths = {
+            round_num: os.path.join(
                 self.results_dir, f"round_{round_num}", "global_model"
             )
+            for round_num in rounds
+        }
+        available_rounds = {
+            round_num for round_num, path in model_paths.items() if os.path.isdir(path)
+        }
+        if not available_rounds:
+            requested = ", ".join(str(round_num) for round_num in rounds) or "none"
+            raise FileNotFoundError(
+                f"No global-model checkpoint found in {self.results_dir} "
+                f"for requested rounds: {requested}."
+            )
+        if self.config.get("benchmark_inference", False) and not (
+            benchmark_rounds & available_rounds
+        ):
+            raise FileNotFoundError(
+                "None of the requested benchmark rounds has a global-model checkpoint."
+            )
 
-            if not os.path.exists(model_path):
+        missing_rounds = sorted(set(rounds).difference(available_rounds))
+        if missing_rounds:
+            print(f"Missing checkpoints for rounds {missing_rounds}; evaluating available rounds.")
+
+        tokenizer = self._build_tokenizer()
+        self._cached_tokenizer_pad_id = tokenizer.pad_token_id
+
+        all_f1_results = []
+        all_temporal_results = []
+        all_bench_results = []
+        evaluated_checkpoints = 0
+        print(f"Evaluating {len(available_rounds)} available checkpoint(s)...")
+
+        for round_num in rounds:
+            print(f"\n--- Evaluating Round {round_num} ---")
+            model_path = model_paths[round_num]
+
+            if round_num not in available_rounds:
                 print(f"Model for round {round_num} not found. Skipping.")
                 continue
 
             print("Loading model...")
             model = self._load_model_from_path(model_path)
+            evaluated_checkpoints += 1
 
             # Optional inference benchmark (deployability)
             if (
@@ -849,10 +1012,8 @@ class Evaluator:
                 if temporal_mode == "window":
                     # Windowed evaluation (aggregate per Src IP and time bin)
                     window_df = self._build_windowed_df(self.test_df, scores)
-                    if window_df is None or window_df.empty:
-                        print(
-                            "  Windowed evaluation skipped: unable to build windows (missing Timestamp/Src IP?)."
-                        )
+                    if window_df.empty:
+                        print("  Windowed evaluation skipped: no valid timestamp windows.")
                         continue
 
                     if threshold_mode == "fpr_target":
@@ -891,7 +1052,8 @@ class Evaluator:
 
                     print(
                         f"  K={k} (window): F1={f1:.4f} | Threshold={th:.4f} ({threshold_mode})"
-                        f" | Precision={precision:.4f}, Recall={recall:.4f}, BenignFPR={benign_fpr:.4f}"
+                        f" | Precision={precision:.4f}, Recall={recall:.4f}, "
+                        f"BenignFPR={benign_fpr:.4f}"
                     )
 
                     all_f1_results.append(
@@ -977,7 +1139,8 @@ class Evaluator:
 
                     print(
                         f"  K={k}: F1={f1:.4f} | Threshold={th:.4f} ({threshold_mode})"
-                        f" | Precision={precision:.4f}, Recall={recall:.4f}, BenignFPR={benign_fpr:.4f}"
+                        f" | Precision={precision:.4f}, Recall={recall:.4f}, "
+                        f"BenignFPR={benign_fpr:.4f}"
                     )
 
                     all_f1_results.append(
@@ -1022,6 +1185,11 @@ class Evaluator:
             del model
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+        if evaluated_checkpoints == 0 or not all_f1_results:
+            raise RuntimeError(
+                "Evaluation produced no model metrics; no result CSV was written."
+            )
 
         # Save final results
         f1_df = pd.DataFrame(all_f1_results)
