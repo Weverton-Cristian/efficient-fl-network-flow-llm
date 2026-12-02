@@ -12,6 +12,7 @@ htmlcov/
 
 # Virtual environments and local settings
 .venv/
+.venv-reference/
 venv/
 env/
 .env

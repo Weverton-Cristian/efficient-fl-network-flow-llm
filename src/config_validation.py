@@ -221,6 +221,13 @@ def validate_config(config: Mapping[str, Any]) -> dict[str, Any]:
 
     if not isinstance(_require(validated, "lora"), bool):
         raise ConfigValidationError("lora must be a boolean")
+    client_qlora = validated.get("client_qlora", False)
+    if not isinstance(client_qlora, bool):
+        raise ConfigValidationError("client_qlora must be a boolean")
+    if client_qlora and (not validated["lora"] or training_task != "sequence_classification"):
+        raise ConfigValidationError(
+            "client_qlora requires lora=true and training_task=sequence_classification."
+        )
     if validated["lora"]:
         _positive_int(validated, "lora_rank")
         _positive_float(validated, "lora_alpha_multiplier")

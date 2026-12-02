@@ -2,6 +2,7 @@ import os
 import re
 import time
 from contextlib import nullcontext
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from transformers import (
     AutoTokenizer,
 )
 
+from src.monitoring.metrics_writer import write_csv_atomic
 from src.utils.hf import hf_from_pretrained_kwargs, hf_set_dtype_arg
 from src.utils.peft_utils import install_modules_to_save_dtype_bridges
 
@@ -812,6 +814,7 @@ class Evaluator:
             "detection_coverage": detection_coverage_ratio,
             "benign_fpr": benign_fpr,
             "num_attacked_devices": attacked_devices,
+            "first_alert_requires_anomaly": True,
             # FedProx parameters for comparison
             "fedprox_mu": float(self.config.get("fedprox_mu", 0.0)),
             "aggregation_method": "FedProx"
@@ -942,7 +945,13 @@ class Evaluator:
         all_f1_results = []
         all_temporal_results = []
         all_bench_results = []
-        evaluated_checkpoints = 0
+        round_timings = []
+        outputs = (
+            ("f1_scores", all_f1_results),
+            ("temporal_metrics", all_temporal_results),
+            ("inference_benchmark", all_bench_results),
+            ("evaluation_round_timing", round_timings),
+        )
         print(f"Evaluating {len(available_rounds)} available checkpoint(s)...")
 
         for round_num in rounds:
@@ -953,9 +962,9 @@ class Evaluator:
                 print(f"Model for round {round_num} not found. Skipping.")
                 continue
 
+            round_start = time.perf_counter()
             print("Loading model...")
             model = self._load_model_from_path(model_path)
-            evaluated_checkpoints += 1
 
             # Optional inference benchmark (deployability)
             if (
@@ -1186,28 +1195,25 @@ class Evaluator:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        if evaluated_checkpoints == 0 or not all_f1_results:
+            duration_seconds = time.perf_counter() - round_start
+            round_timings.append(
+                {"round": round_num, "evaluation_duration_seconds": duration_seconds}
+            )
+            if all_f1_results:
+                for basename, rows in outputs:
+                    if rows:
+                        fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+                        write_csv_atomic(self._output_csv_path(basename), rows, fieldnames)
+                print(f"Evaluation for round {round_num} saved ({duration_seconds:.2f}s).")
+
+        if not all_f1_results:
             raise RuntimeError(
                 "Evaluation produced no model metrics; no result CSV was written."
             )
 
-        # Save final results
-        f1_df = pd.DataFrame(all_f1_results)
-        f1_results_path = self._output_csv_path("f1_scores")
-        f1_df.to_csv(f1_results_path, index=False)
-        print(f"\nEvaluation complete. F1 score results saved to {f1_results_path}")
-
-        # Salva métricas temporais, se tiverem sido calculadas
-        if all_temporal_results:
-            temporal_df = pd.DataFrame(all_temporal_results)
-            temporal_results_path = self._output_csv_path("temporal_metrics")
-            temporal_df.to_csv(temporal_results_path, index=False)
-            print(
-                f"Temporal evaluation complete. Results saved to {temporal_results_path}"
-            )
-
-        if all_bench_results:
-            bench_df = pd.DataFrame(all_bench_results)
-            bench_path = self._output_csv_path("inference_benchmark")
-            bench_df.to_csv(bench_path, index=False)
-            print(f"Inference benchmark complete. Results saved to {bench_path}")
+        print(f"\nEvaluation complete. Results saved to {self.output_dir}")
+        return {
+            basename: Path(self._output_csv_path(basename))
+            for basename, rows in outputs
+            if rows
+        }

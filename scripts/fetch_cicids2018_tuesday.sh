@@ -7,7 +7,7 @@ DEST_DIR="${PROJECT_ROOT}/data/wifi/raw"
 DEST_FILE="${DEST_DIR}/Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv"
 PART_FILE="${DEST_FILE}.part"
 SOURCE_URL="https://cse-cic-ids2018.s3.amazonaws.com/Processed%20Traffic%20Data%20for%20ML%20Algorithms/Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv"
-EXPECTED_SHA256="7287a4d7740a1dddbf330ceb2beb6a4889d33ba63674558a68b5eb50d16711df"
+read -r EXPECTED_SHA256 _ < "${PROJECT_ROOT}/configs/wifi_tuesday_reference.sha256"
 
 mkdir -p "${DEST_DIR}"
 
@@ -58,4 +58,4 @@ echo "  ${DEST_FILE}"
 echo "  SHA-256: ${EXPECTED_SHA256}"
 echo
 echo "You can now run:"
-echo "  uv run python main.py --config configs/config_wifi.yaml --stage process"
+echo "  bash run.sh"

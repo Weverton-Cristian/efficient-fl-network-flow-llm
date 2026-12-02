@@ -31,6 +31,7 @@ def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
 
     Supported config keys:
       - hf_cache_dir: str | None
+      - hf_revision: str | None
       - hf_local_files_only: bool | None
       - hf_offline: bool (implies local_files_only)
       - hf_revision: immutable model/tokenizer revision | None

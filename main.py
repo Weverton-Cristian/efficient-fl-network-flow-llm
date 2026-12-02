@@ -3,7 +3,10 @@ import copy
 import multiprocessing as mp
 import os
 import random
+import sys
+from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
 
 import yaml
 
@@ -48,6 +51,9 @@ def main(config_path, config_overrides=None, stages=None):
     """
     Main function to orchestrate the federated learning pipeline.
     """
+    run_start = perf_counter()
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+
     # 1. Load Configuration
     with open(config_path, encoding="utf-8") as f:
         config = yaml.safe_load(f)
@@ -62,13 +68,65 @@ def main(config_path, config_overrides=None, stages=None):
     apply_hf_environment(config)
     _set_global_seed(config)
 
-    project_root = os.path.dirname(os.path.abspath(__file__))
-    if "train" in requested_stages or "evaluate" in requested_stages:
-        prepare_run_directory(
-            config,
-            project_root=Path(project_root),
-            training_requested="train" in requested_stages,
+    if "train" not in requested_stages and "evaluate" not in requested_stages:
+        _run_stages(config, requested_stages)
+        return
+
+    if "train" in requested_stages and config.get("client_qlora"):
+        from src.federated_learning.client import validate_client_qlora
+
+        validate_client_qlora(config)
+
+    from src.monitoring.metrics_writer import write_json_atomic
+
+    results_dir = prepare_run_directory(
+        config,
+        project_root=Path(__file__).resolve().parent,
+        training_requested="train" in requested_stages,
+    )
+    timing_path = results_dir / (
+        "run_timing.json" if "train" in requested_stages else "evaluation_only_timing.json"
+    )
+    timing = {
+        "status": "running",
+        "started_at_utc": started_at_utc,
+        "finished_at_utc": None,
+        "total_seconds": None,
+    }
+    write_json_atomic(timing_path, timing)
+    status = "failed"
+    try:
+        evaluation_outputs = _run_stages(config, requested_stages)
+        status = "completed"
+    except KeyboardInterrupt:
+        status = "interrupted"
+        raise
+    finally:
+        total_seconds = perf_counter() - run_start
+        timing.update(
+            status=status,
+            finished_at_utc=datetime.now(timezone.utc).isoformat(),
+            total_seconds=total_seconds,
         )
+        try:
+            write_json_atomic(timing_path, timing)
+        except OSError as exc:
+            if status == "completed":
+                raise
+            print(f"Could not save run timing to {timing_path}: {exc}", file=sys.stderr)
+        else:
+            print(f"Total run time ({status}): {total_seconds:.2f}s. Saved to {timing_path}")
+
+    if "evaluate" in requested_stages:
+        from src.evaluation.plots import generate_plots
+
+        plots = generate_plots(results_dir, evaluation_outputs)
+        if plots:
+            print(f"Saved {len(plots)} plots to {plots[0].parent}")
+
+
+def _run_stages(config, requested_stages):
+    evaluation_outputs = []
 
     if "process" in requested_stages:
         from src.data_processing.wifi_processor import WiFiProcessor
@@ -92,7 +150,7 @@ def main(config_path, config_overrides=None, stages=None):
 
         print("\n--- Starting Evaluation ---")
         evaluator = Evaluator(config)
-        evaluator.evaluate()
+        evaluation_outputs.append(evaluator.evaluate())
         print("--- Evaluation Complete ---")
 
     # 5. Optional additional evaluation runs (e.g., operational fpr_target + temporal metrics)
@@ -109,8 +167,9 @@ def main(config_path, config_overrides=None, stages=None):
                 eval_config["evaluation_run_name"] = name
             print(f"\n--- Evaluation Override {i}/{len(evaluation_runs)}: {name} ---")
             evaluator = Evaluator(validate_config(eval_config))
-            evaluator.evaluate()
+            evaluation_outputs.append(evaluator.evaluate())
         print("--- Additional Evaluations Complete ---")
+    return evaluation_outputs
 
 def _parse_cli_overrides(raw_overrides: list[str] | None) -> dict:
     """

@@ -1,5 +1,4 @@
 import concurrent.futures
-import csv
 import hashlib
 import json
 import math
@@ -22,6 +21,7 @@ from src.monitoring import (
     TelemetryMetricsWriter,
     partition_client_results,
 )
+from src.monitoring.metrics_writer import write_csv_atomic
 
 from .client import ClientTrainer, derive_client_seed
 
@@ -398,10 +398,7 @@ class FederatedServer:
         os.makedirs(out_dir, exist_ok=True)
         out_path = os.path.join(out_dir, "communication_metrics.csv")
         fieldnames = list(self.communication_metrics[0].keys())
-        with open(out_path, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
-            writer.writerows(self.communication_metrics)
+        write_csv_atomic(out_path, self.communication_metrics, fieldnames)
         print(f"Communication metrics saved to: {out_path}")
 
     def _client_split_fingerprint(self):
@@ -1259,6 +1256,7 @@ class FederatedServer:
                 checkpoint_seconds=checkpoint_seconds,
                 round_duration_seconds=round_elapsed,
             )
+            self._save_communication_metrics()
 
             print(
                 f"Round {round_num} completed in {format_time(round_elapsed)} | "
@@ -1507,6 +1505,7 @@ class FederatedServer:
                 checkpoint_seconds=checkpoint_seconds,
                 round_duration_seconds=round_elapsed,
             )
+            self._save_communication_metrics()
 
             print(
                 f"Round {round_num} completed in {format_time(round_elapsed)} | "

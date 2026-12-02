@@ -9,6 +9,37 @@ determinísticos, tokeniza o treino, distribui os exemplos entre clientes,
 treina localmente e agrega os parâmetros no servidor. Ao final, avalia cada
 checkpoint global usando um limiar calibrado apenas com tráfego benigno.
 
+## Experimento LoRA × QLoRA de 12 rodadas
+
+Em um servidor Linux com Python 3.13, Git e uma GPU NVIDIA com driver
+compatível com CUDA 12.8, execute:
+
+```bash
+git clone https://github.com/Weverton-Cristian/efficient-fl-network-flow-llm.git
+cd efficient-fl-network-flow-llm
+bash run.sh
+```
+
+O comando prepara o ambiente e os dados e executa o **QLoRA na GPU 0**.
+Selecione outra placa por índice ou UUID com, por exemplo, `bash run.sh 1`.
+Para executar o LoRA de referência na mesma GPU, use `bash run.sh 0 lora`.
+Na primeira execução, o servidor precisa de acesso à internet e de
+`wget` ou `curl` para obter os arquivos públicos.
+
+O estudo de referência utiliza a revisão `20ccd5a` para reproduzir os mesmos
+dados, treinamento e calibração da comparação validada. O script guarda
+checkpoints, CSVs, gráficos, log e metadados da GPU em
+`results/<simulation_name>/`. O perfil principal descrito abaixo usa o pipeline
+da `main`, com pré-processamento em streaming e calibração por estatísticas de
+ordem. Para experimentos nessa configuração, `client_qlora: true` habilita a
+quantização NF4 nos clientes que treinam classificação supervisionada com LoRA.
+
+### Execução em outro servidor
+
+Os comandos acima podem ser usados a partir de qualquer clone da `main`. Para
+comparar tempo, memória e energia, use os resultados de LoRA e QLoRA da mesma
+GPU e do mesmo servidor.
+
 ## Estado desta versão
 
 - O CSV bruto e todos os artefatos derivados ficam fora do Git.

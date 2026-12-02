@@ -1,0 +1,4 @@
+7287a4d7740a1dddbf330ceb2beb6a4889d33ba63674558a68b5eb50d16711df  wifi/raw/Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv
+f3fc9b2d77ed250700c2fb2bc3c051dbe97b7e177a7f3b1d551603b9a62d007d  wifi/processed/train.csv
+735ce07052855a42d49ad91a71600635c103063df4ab15cf4f21bc78ac825bd1  wifi/processed/test.csv
+bfa39b61e9f5ea0fd8ed37a6524075eddd4da938f0eaa8e5e16a08a864bb8b70  wifi/processed/calibration.csv
