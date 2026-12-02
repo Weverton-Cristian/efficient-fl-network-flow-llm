@@ -3,11 +3,18 @@ import argparse
 import os
 import copy
 import random
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from time import perf_counter
 import numpy as np
 import torch
 from src.data_processing.wifi_processor import WiFiProcessor
+from src.federated_learning.client import validate_client_qlora
 from src.federated_learning.server import FederatedServer
 from src.evaluation.evaluator import Evaluator
+from src.evaluation.plots import generate_plots
+from src.monitoring.metrics_writer import write_json_atomic
 from src.utils.hf import apply_hf_environment
 
 def _merge_overrides(base: dict, overrides: dict) -> dict:
@@ -41,6 +48,9 @@ def main(config_path, config_overrides=None):
     """
     Main function to orchestrate the federated learning pipeline.
     """
+    run_start = perf_counter()
+    started_at_utc = datetime.now(timezone.utc).isoformat()
+
     # 1. Load Configuration
     try:
         with open(config_path, "r") as f:
@@ -50,6 +60,59 @@ def main(config_path, config_overrides=None):
         return
     config = _merge_overrides(config, config_overrides)
 
+    results_dir = Path(config["results_path"]) / config["simulation_name"]
+    client_qlora = config.get("client_qlora", False)
+    if client_qlora:
+        validate_client_qlora(config)
+        try:
+            results_dir.mkdir(parents=True, exist_ok=False)
+        except FileExistsError as exc:
+            raise FileExistsError(
+                f"Results already exist at {results_dir}. Select a new simulation_name."
+            ) from exc
+
+    timing_path = results_dir / "run_timing.json"
+    timing = {
+        "status": "running",
+        "started_at_utc": started_at_utc,
+        "finished_at_utc": None,
+        "total_seconds": None,
+    }
+    write_json_atomic(timing_path, timing)
+
+    status = "failed"
+    try:
+        if client_qlora:
+            (results_dir / "config.yaml").write_text(
+                yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
+            )
+        evaluation_outputs = _run_pipeline(config)
+        status = "completed"
+    except KeyboardInterrupt:
+        status = "interrupted"
+        raise
+    finally:
+        total_seconds = perf_counter() - run_start
+        timing.update(
+            status=status,
+            finished_at_utc=datetime.now(timezone.utc).isoformat(),
+            total_seconds=total_seconds,
+        )
+        try:
+            write_json_atomic(timing_path, timing)
+        except OSError as exc:
+            if status == "completed":
+                raise
+            print(f"Could not save run timing to {timing_path}: {exc}", file=sys.stderr)
+        else:
+            print(f"Total run time ({status}): {total_seconds:.2f}s. Saved to {timing_path}")
+
+    plots = generate_plots(timing_path.parent, evaluation_outputs)
+    if plots:
+        print(f"Saved {len(plots)} plots to {plots[0].parent}")
+
+
+def _run_pipeline(config):
     print("Configuration loaded successfully.")
     print(f"Starting simulation: {config.get('simulation_name', 'N/A')}")
 
@@ -78,7 +141,7 @@ def main(config_path, config_overrides=None):
     # 4. Execute Evaluation
     print("\n--- Starting Evaluation ---")
     evaluator = Evaluator(config)
-    evaluator.evaluate()
+    evaluation_outputs = [evaluator.evaluate()]
     print("--- Evaluation Complete ---")
 
     # 5. Optional additional evaluation runs (e.g., operational fpr_target + temporal metrics)
@@ -91,8 +154,9 @@ def main(config_path, config_overrides=None):
             eval_config = _merge_overrides(config, overrides)
             print(f"\n--- Evaluation Override {i}/{len(evaluation_runs)}: {name} ---")
             evaluator = Evaluator(eval_config)
-            evaluator.evaluate()
+            evaluation_outputs.append(evaluator.evaluate())
         print("--- Additional Evaluations Complete ---")
+    return evaluation_outputs
 
 import multiprocessing as mp
 

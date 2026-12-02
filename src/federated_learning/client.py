@@ -11,17 +11,36 @@ from transformers import (
     AutoModelForCausalLM,
     AutoModelForMaskedLM,
     AutoModelForSequenceClassification,
+    BitsAndBytesConfig,
     TrainingArguments,
     Trainer,
     DataCollatorForLanguageModeling,
     DataCollatorWithPadding,
 )
 from transformers.data.data_collator import pad_without_fast_tokenizer_warning
-from peft import PeftModel
+from peft import PeftConfig, PeftModel, prepare_model_for_kbit_training
 from datasets import load_from_disk
 
 from src.utils.hf import hf_from_pretrained_kwargs, hf_set_dtype_arg
-from src.utils.peft_utils import prepare_peft_model_for_mixed_precision
+from src.utils.peft_utils import (
+    install_modules_to_save_dtype_bridges,
+    prepare_peft_model_for_mixed_precision,
+)
+
+
+def validate_client_qlora(config: dict) -> None:
+    """Check the requirements of supervised client-side QLoRA."""
+    if not config.get("client_qlora", False):
+        return
+    training_task = str(config.get("training_task", "")).strip().lower()
+    if not config.get("lora") or training_task != "sequence_classification":
+        raise ValueError("client_qlora requires lora=true and training_task=sequence_classification.")
+    if not torch.cuda.is_available():
+        raise RuntimeError("client_qlora requires a CUDA GPU. No CUDA device is available in this session.")
+    if torch.cuda.device_count() != 1:
+        raise RuntimeError(
+            "Select one GPU with CUDA_VISIBLE_DEVICES for client_qlora to keep the local batch size per client."
+        )
 
 
 @dataclass
@@ -189,6 +208,45 @@ class ClientTrainer:
                     f"Examples: {sample}"
                 )
 
+    def _load_qlora_model(self, model_path, hf_kwargs, train_dtype, device):
+        from bitsandbytes.nn import Linear4bit
+
+        adapter_config = PeftConfig.from_pretrained(model_path)
+        quantization_config = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=train_dtype,
+            # The 4-bit loader also uses this field for modules it must leave dense.
+            llm_int8_skip_modules=adapter_config.modules_to_save,
+        )
+        backbone = AutoModelForSequenceClassification.from_pretrained(
+            self.model_name,
+            num_labels=int(self.config.get("num_labels", 2)),
+            quantization_config=quantization_config,
+            device_map={"": device},
+            **hf_kwargs,
+        )
+        quantized_layers = sum(
+            isinstance(module, Linear4bit) and module.weight.bnb_quantized
+            for module in backbone.modules()
+        )
+        if not quantized_layers:
+            raise RuntimeError("QLoRA client did not load any quantized 4-bit layers.")
+
+        # Match the baseline's gradient checkpointing policy. The LoRA casting
+        # helper would cast packed 4-bit weights to a floating-point tensor.
+        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=False)
+        model = PeftModel.from_pretrained(
+            backbone, model_path, config=adapter_config, is_trainable=True, torch_device=device
+        )
+        install_modules_to_save_dtype_bridges(model)
+        print(
+            f"  QLoRA on {device}: {quantized_layers} NF4 layers, "
+            f"double quantization, compute={train_dtype}"
+        )
+        return model
+
     def _load_model_for_training(self, round_num):
         """Loads the global model from the previous round and prepares it for training."""
         hf_kwargs = hf_from_pretrained_kwargs(self.config)
@@ -201,6 +259,10 @@ class ClientTrainer:
             "global_model",
         )
         print(f"Client {self.client_id}: Loading model from {model_path}")
+
+        if self.config.get("client_qlora", False):
+            validate_client_qlora(self.config)
+            return self._load_qlora_model(model_path, hf_kwargs, train_dtype, f"cuda:{self.gpu_id}")
 
         legacy_4bit = bool(self.config.get("legacy_4bit_training", False))
 

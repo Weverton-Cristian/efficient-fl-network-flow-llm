@@ -20,3 +20,7 @@ bash scripts/fetch_cicids2018_tuesday.sh
 O pré-processamento criará arquivos locais em `data/wifi/processed/`. Esses
 arquivos, o Dataset Arrow tokenizado e os shards federados permanecem ignorados
 pelo Git.
+
+Para as execuções de referência de 12 rodadas, `scripts/run_reference.sh`
+prepara os dados e confere o SHA-256 do CSV bruto e das partições de treino,
+teste e calibração. Consulte as instruções de [execução em outro servidor](../README.md#execução-em-outro-servidor).

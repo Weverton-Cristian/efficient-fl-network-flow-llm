@@ -1,5 +1,6 @@
 import os
 from contextlib import nullcontext
+from pathlib import Path
 import pandas as pd
 import numpy as np
 import torch
@@ -15,6 +16,7 @@ import warnings
 
 warnings.filterwarnings("ignore")
 
+from src.monitoring.metrics_writer import write_csv_atomic
 from src.utils.hf import hf_from_pretrained_kwargs, hf_set_dtype_arg
 from src.utils.peft_utils import install_modules_to_save_dtype_bridges
 
@@ -204,6 +206,8 @@ class Evaluator:
     def _eval_model_load_kwargs(self):
         kwargs = hf_from_pretrained_kwargs(self.config)
         dtype_name = str(self.config.get("eval_torch_dtype", "")).lower().strip()
+        if dtype_name in ("float32", "fp32", "float"):
+            return hf_set_dtype_arg(kwargs, torch.float32)
         if torch.cuda.is_available():
             if dtype_name in ("float16", "fp16", "half"):
                 kwargs = hf_set_dtype_arg(kwargs, torch.float16)
@@ -765,6 +769,13 @@ class Evaluator:
         all_f1_results = []
         all_temporal_results = []
         all_bench_results = []
+        round_timings = []
+        outputs = (
+            ("f1_scores", all_f1_results),
+            ("temporal_metrics", all_temporal_results),
+            ("inference_benchmark", all_bench_results),
+            ("evaluation_round_timing", round_timings),
+        )
         print(f"Evaluating {self.config['num_rounds']} rounds...")
 
         rounds = list(range(1, int(self.config["num_rounds"]) + 1))
@@ -791,6 +802,7 @@ class Evaluator:
                 print(f"Model for round {round_num} not found. Skipping.")
                 continue
 
+            round_start = time.perf_counter()
             print("Loading model...")
             model = self._load_model_from_path(model_path)
 
@@ -1023,23 +1035,24 @@ class Evaluator:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
-        # Save final results
-        f1_df = pd.DataFrame(all_f1_results)
-        f1_results_path = self._output_csv_path("f1_scores")
-        f1_df.to_csv(f1_results_path, index=False)
-        print(f"\nEvaluation complete. F1 score results saved to {f1_results_path}")
-
-        # Salva métricas temporais, se tiverem sido calculadas
-        if all_temporal_results:
-            temporal_df = pd.DataFrame(all_temporal_results)
-            temporal_results_path = self._output_csv_path("temporal_metrics")
-            temporal_df.to_csv(temporal_results_path, index=False)
-            print(
-                f"Temporal evaluation complete. Results saved to {temporal_results_path}"
+            duration_seconds = time.perf_counter() - round_start
+            round_timings.append(
+                {
+                    "round": round_num,
+                    "evaluation_duration_seconds": duration_seconds,
+                }
             )
+            for basename, rows in outputs:
+                if rows or basename == "f1_scores":
+                    fieldnames = list(dict.fromkeys(key for row in rows for key in row))
+                    write_csv_atomic(self._output_csv_path(basename), rows, fieldnames)
+            print(f"Evaluation for round {round_num} saved ({duration_seconds:.2f}s).")
 
-        if all_bench_results:
-            bench_df = pd.DataFrame(all_bench_results)
-            bench_path = self._output_csv_path("inference_benchmark")
-            bench_df.to_csv(bench_path, index=False)
-            print(f"Inference benchmark complete. Results saved to {bench_path}")
+        if not round_timings:
+            write_csv_atomic(self._output_csv_path("f1_scores"), [], [])
+        print(f"\nEvaluation complete. Results saved to {self.output_dir}")
+        return {
+            basename: Path(self._output_csv_path(basename))
+            for basename, rows in outputs
+            if rows
+        }

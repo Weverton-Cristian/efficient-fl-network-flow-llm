@@ -29,6 +29,7 @@ def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
 
     Supported config keys:
       - hf_cache_dir: str | None
+      - hf_revision: str | None
       - hf_local_files_only: bool | None
       - hf_offline: bool (implies local_files_only)
     """
@@ -43,6 +44,9 @@ def hf_from_pretrained_kwargs(config: dict[str, Any]) -> dict[str, Any]:
     cache_dir = config.get("hf_cache_dir")
     if cache_dir:
         out["cache_dir"] = str(cache_dir)
+    revision = config.get("hf_revision")
+    if revision:
+        out["revision"] = str(revision)
     return out
 
 

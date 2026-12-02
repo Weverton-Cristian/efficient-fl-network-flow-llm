@@ -21,15 +21,14 @@ O snapshot inicial contém somente o núcleo WiFi necessário para:
 
 O roadmap deste novo projeto inclui:
 
-- QLoRA e quantização INT8/INT4;
+- QLoRA nos clientes (implementado) e outras estratégias INT8/INT4;
 - compressão de atualizações federadas;
 - redução do consumo de RAM e VRAM;
 - telemetria de tempo, memória, utilização e energia (implementada);
 - testes rápidos e perfis reprodutíveis;
 - melhorias de arquitetura e qualidade do código.
 
-QLoRA ainda não faz parte desta etapa. A telemetria está habilitada no perfil
-controlado usado para as comparações.
+A telemetria está habilitada nos perfis usados para as comparações.
 
 ## Conteúdo deliberadamente excluído
 
@@ -48,8 +47,10 @@ Não são versionados:
 
 ```text
 configs/config_wifi.yaml        perfil controlado WiFi com telemetria
+configs/config_wifi_qlora_12r.yaml
 data/README.md                  obtenção e posicionamento dos dados
 scripts/fetch_cicids2018_tuesday.sh
+scripts/run_reference.sh        execução de referência em uma GPU
 scripts/evaluate_existing_experiment.py
 src/data_processing/            processamento WiFi
 src/federated_learning/         clientes, servidor e agregação
@@ -120,7 +121,21 @@ Os arquivos são atualizados de forma atômica durante o treinamento em
   disponíveis;
 - `round_resource_metrics.csv`: duração da fase de clientes, agregação,
   checkpoint, status e totais de sucesso/falha por rodada;
+- `communication_metrics.csv`: volume das atualizações dos clientes, salvo ao
+  fim de cada rodada;
 - `training_resource_summary.json`: resumo acumulado da execução.
+
+O `main.py` grava também `run_timing.json` no diretório da simulação. O campo
+`total_seconds` mede o tempo corrido da leitura da configuração até o fim do
+pipeline de treino e avaliação, incluindo pré-processamento, treino, calibração
+e avaliações. A geração dos gráficos ocorre após a gravação desse tempo. O campo
+`status` indica se a execução está em andamento, terminou, falhou ou foi
+interrompida pelo teclado.
+
+Ao avaliar cada checkpoint, o avaliador atualiza os CSVs de qualidade e as
+métricas opcionais que estiverem habilitadas. O arquivo
+`evaluation_round_timing_fpr_target.csv` registra o tempo de avaliação por
+rodada no perfil padrão, incluindo o carregamento do modelo e a calibração.
 
 `psutil` fornece CPU/RAM e `nvidia-ml-py` fornece métricas NVML da GPU. No modo
 não estrito padrão, coletores indisponíveis são registrados no campo
@@ -133,12 +148,87 @@ a GPU inteira; em uma GPU compartilhada, também podem incluir outras cargas.
 O monitor associa o índice CUDA lógico à GPU NVML por UUID ou pelo mapeamento de
 `CUDA_VISIBLE_DEVICES`, registrando a origem dessa associação no CSV.
 
+## Gráficos de uma execução
+
+Ao concluir o treino e as avaliações, `main.py` gera os PNGs em
+`results/<simulation_name>/graficos/`. As figuras trazem, acima dos gráficos,
+uma explicação das métricas e um resumo dos resultados registrados. O conjunto
+inclui qualidade, limiar, detecção temporal, duração, memória, CPU, GPU, energia,
+vazão e volume de atualizações conforme os CSVs disponíveis.
+
+Para gerar novamente os gráficos da baseline LoRA de 12 rodadas, use os CSVs
+arquivados da execução. Esse comando usa apenas os arquivos de resultados.
+
+```bash
+python -m src.evaluation.plots results/lora_referencia_12r_50c_r8_20261126T210843Z
+```
+
+## QLoRA nos clientes
+
+`configs/config_wifi_qlora_12r.yaml` reproduz as condições da baseline de 12
+rodadas, com 10 clientes selecionados de um total de 50 por rodada, semente 42,
+200 passos locais, lote 2 e LoRA rank 8. O perfil fixa a revisão do SmolLM-135M
+registrada na baseline e reutiliza os dados já processados.
+
+Nos clientes, o bitsandbytes carrega as camadas lineares congeladas em NF4 com
+dupla quantização e cálculo em FP16. O PEFT prepara as camadas não quantizadas
+em FP32 e carrega do checkpoint global os mesmos adaptadores e a mesma cabeça
+de classificação treinável em FP32. O servidor agrega essas atualizações com
+FedAvg. A avaliação global usa FP32 e calibra cada checkpoint com o mesmo
+conjunto de 35 mil fluxos benignos e a mesma meta de 10% de falsos positivos.
+
+### Execução em outro servidor
+
+No diretório do clone em um servidor Linux, use Python 3.13 e uma GPU NVIDIA com driver compatível
+com CUDA 12.8 e acesso ao S3 e ao Hugging Face na primeira preparação.
+As versões abaixo seguem o ambiente usado na baseline:
+
+```bash
+python3.13 -m venv .venv
+source .venv/bin/activate
+python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements-reference.txt
+bash scripts/fetch_cicids2018_tuesday.sh
+nvidia-smi --list-gpus
+bash scripts/run_reference.sh 0 qlora
+```
+
+Troque `0` pelo índice ou UUID da GPU livre que vai usar. O script prepara o
+dataset, valida os hashes das partições frente à baseline e obtém a revisão
+fixada do SmolLM. O treino começa depois dessa preparação. Para medir o custo
+de LoRA e QLoRA no mesmo servidor e na mesma GPU, execute também
+`bash scripts/run_reference.sh 0 lora` com a mesma seleção de placa.
+
+O script guarda a configuração efetiva, checkpoints, CSVs de qualidade e
+recursos por rodada, tempo total e gráficos em `results/<simulation_name>/`.
+A pasta também contém o log, hashes dos dados, versões instaladas, versão do
+código e identificação da GPU. `validation.log` confirma as 12 avaliações e as
+120 participações bem-sucedidas.
+
+### Teste rápido
+
+Para validar o fluxo em CUDA com um cliente e dois passos locais, use o mesmo
+ambiente virtual e selecione a GPU desejada:
+
+```bash
+python -m scripts.prepare_reference_data
+CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 python -u main.py --config configs/config_wifi_qlora_12r.yaml \
+  --set "simulation_name=qlora_smoke_$(date -u +%Y%m%dT%H%M%SZ)" \
+  --set num_rounds=1 --set client_frac=0.02 --set max_steps=2 \
+  --set calibration_num_samples=128
+```
+
+Esse teste usa o conjunto de teste completo. Compare as métricas de qualidade
+dos mesmos checkpoints, o tempo local e por rodada, RAM, CPU, VRAM, potência,
+energia, vazão e volume de atualizações. As medições de energia da GPU cobrem os
+intervalos monitorados de treino local.
+
 ## Princípio de reprodutibilidade
 
-`configs/config_wifi.yaml` é a única configuração autoritativa do experimento.
-As comparações LoRA/QLoRA devem manter 5 rodadas, 10 clientes e a mesma fração
-de seleção, alterar o `simulation_name` quando necessário e registrar cada etapa
-em um commit.
+`configs/config_wifi.yaml` contém o perfil rápido de 5 rodadas. Para comparar
+LoRA e QLoRA, `scripts/run_reference.sh` utiliza o perfil de 12 rodadas,
+50 clientes e seleção de 20% por rodada. Use as medições da mesma GPU e do
+mesmo servidor para a comparação de recursos.
 
 ## Licença e citação
 
