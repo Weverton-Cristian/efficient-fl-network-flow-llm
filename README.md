@@ -51,6 +51,7 @@ configs/config_wifi_qlora_12r.yaml
 data/README.md                  obtenção e posicionamento dos dados
 scripts/fetch_cicids2018_tuesday.sh
 scripts/run_reference.sh        execução de referência em uma GPU
+run.sh                          instalação, preparação e execução de referência
 scripts/evaluate_existing_experiment.py
 src/data_processing/            processamento WiFi
 src/federated_learning/         clientes, servidor e agregação
@@ -179,25 +180,25 @@ conjunto de 35 mil fluxos benignos e a mesma meta de 10% de falsos positivos.
 
 ### Execução em outro servidor
 
-No diretório do clone em um servidor Linux, use Python 3.13 e uma GPU NVIDIA com driver compatível
-com CUDA 12.8 e acesso ao S3 e ao Hugging Face na primeira preparação.
-As versões abaixo seguem o ambiente usado na baseline:
+Em um servidor Linux com Python 3.13, Git e uma GPU NVIDIA com driver
+compatível com CUDA 12.8, clone a branch e execute:
 
 ```bash
-python3.13 -m venv .venv
-source .venv/bin/activate
-python -m pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu128
-python -m pip install -r requirements-reference.txt
-bash scripts/fetch_cicids2018_tuesday.sh
-nvidia-smi --list-gpus
-bash scripts/run_reference.sh 0 qlora
+git clone --branch feat/qlora-reference https://github.com/Weverton-Cristian/efficient-fl-network-flow-llm.git
+cd efficient-fl-network-flow-llm
+bash run.sh
 ```
 
-Troque `0` pelo índice ou UUID da GPU livre que vai usar. O script prepara o
-dataset, valida os hashes das partições frente à baseline e obtém a revisão
-fixada do SmolLM. O treino começa depois dessa preparação. Para medir o custo
-de LoRA e QLoRA no mesmo servidor e na mesma GPU, execute também
-`bash scripts/run_reference.sh 0 lora` com a mesma seleção de placa.
+`bash run.sh` roda o QLoRA de 12 rodadas na GPU 0. Para selecionar outra
+placa, consulte `nvidia-smi --list-gpus` e passe o índice ou UUID, como em
+`bash run.sh 1`. O script cria `.venv-reference`, instala as dependências e
+prepara o dataset e a revisão fixada do SmolLM. O primeiro uso baixa os
+arquivos públicos e requer acesso à internet e `wget` ou `curl`. O treino
+começa após a validação dos hashes das partições e a verificação da GPU livre.
+
+Para medir o LoRA no mesmo servidor e placa, use `bash run.sh 0 lora` com
+a seleção de GPU correspondente. Para rodar com o ambiente já preparado, use
+`source .venv-reference/bin/activate` e `bash scripts/run_reference.sh 0 qlora`.
 
 O script guarda a configuração efetiva, checkpoints, CSVs de qualidade e
 recursos por rodada, tempo total e gráficos em `results/<simulation_name>/`.
@@ -211,6 +212,7 @@ Para validar o fluxo em CUDA com um cliente e dois passos locais, use o mesmo
 ambiente virtual e selecione a GPU desejada:
 
 ```bash
+source .venv-reference/bin/activate
 python -m scripts.prepare_reference_data
 CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 python -u main.py --config configs/config_wifi_qlora_12r.yaml \
   --set "simulation_name=qlora_smoke_$(date -u +%Y%m%dT%H%M%SZ)" \
