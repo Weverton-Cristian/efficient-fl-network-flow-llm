@@ -467,6 +467,60 @@ class ResourceMonitorTests(unittest.TestCase):
         self.assertAlmostEqual(energy, 60.0)
         self.assertEqual(source, "power_integration")
 
+    def test_nvml_delta_and_train_phase_window_isolation(self):
+        mem_values = iter([1000.0, 1100.0, 1350.0, 1200.0])
+        util_values = iter([5.0, 60.0, 80.0, 10.0])
+        power_values = iter([20_000, 100_000, 120_000, 30_000])
+        energy_values = iter([10_000, 12_000, 15_000, 16_000])
+
+        class _SeqNvml:
+            @staticmethod
+            def nvmlInit():
+                return None
+
+            @staticmethod
+            def nvmlShutdown():
+                return None
+
+            @staticmethod
+            def nvmlDeviceGetHandleByIndex(idx):
+                return f"handle-{idx}"
+
+            @staticmethod
+            def nvmlDeviceGetMemoryInfo(_handle):
+                return SimpleNamespace(used=next(mem_values))
+
+            @staticmethod
+            def nvmlDeviceGetUtilizationRates(_handle):
+                return SimpleNamespace(gpu=next(util_values))
+
+            @staticmethod
+            def nvmlDeviceGetPowerUsage(_handle):
+                return next(power_values)
+
+            @staticmethod
+            def nvmlDeviceGetTotalEnergyConsumption(_handle):
+                return next(energy_values)
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            resource_monitor, "_psutil", _FakePsutil
+        ), patch.object(resource_monitor, "_torch", _FakeTorch), patch.object(
+            resource_monitor, "_pynvml", _SeqNvml
+        ):
+            monitor = ResourceMonitor(_enabled_config(telemetry_sample_interval_seconds=10.0), gpu_id=1)
+            monitor.start()
+            monitor.begin_phase("train")
+            monitor.end_phase("train")
+            metrics = monitor.stop()
+
+        self.assertEqual(metrics["gpu_memory_used_initial_bytes"], 1000.0)
+        self.assertEqual(metrics["gpu_memory_used_peak_bytes"], 1350.0)
+        self.assertEqual(metrics["gpu_memory_used_delta_peak_bytes"], 350.0)
+        self.assertAlmostEqual(metrics["gpu_energy_joules"], 6.0)
+        self.assertAlmostEqual(metrics["train_gpu_energy_joules"], 3.0)
+        self.assertAlmostEqual(metrics["train_gpu_utilization_percent_mean"], 70.0)
+        self.assertAlmostEqual(metrics["train_gpu_power_watts_mean"], 110.0)
+
 
 if __name__ == "__main__":
     unittest.main()

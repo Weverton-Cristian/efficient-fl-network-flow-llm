@@ -228,12 +228,34 @@ def validate_config(config: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigValidationError(
             "client_qlora requires lora=true and training_task=sequence_classification."
         )
+    gradient_checkpointing = validated.get("gradient_checkpointing", False)
+    if not isinstance(gradient_checkpointing, bool):
+        raise ConfigValidationError("gradient_checkpointing must be a boolean")
     if validated["lora"]:
         _positive_int(validated, "lora_rank")
         _positive_float(validated, "lora_alpha_multiplier")
         dropout = float(_require(validated, "lora_dropout"))
         if dropout < 0 or dropout >= 1:
             raise ConfigValidationError("lora_dropout must be in [0, 1)")
+        target_modules = validated.get("lora_target_modules")
+        if target_modules is not None:
+            if isinstance(target_modules, str):
+                parsed_targets = [m.strip() for m in target_modules.split(",") if m.strip()]
+                if not parsed_targets:
+                    raise ConfigValidationError(
+                        "lora_target_modules must be a non-empty list of module names or comma-separated string"
+                    )
+            elif isinstance(target_modules, list):
+                if not target_modules or any(
+                    not isinstance(m, str) or not m.strip() for m in target_modules
+                ):
+                    raise ConfigValidationError(
+                        "lora_target_modules must be a non-empty list of module names or comma-separated string"
+                    )
+            else:
+                raise ConfigValidationError(
+                    "lora_target_modules must be a non-empty list of module names or comma-separated string"
+                )
 
     if bool(validated.get("use_parallel_training", False)):
         _positive_int(validated, "max_parallel_gpus")

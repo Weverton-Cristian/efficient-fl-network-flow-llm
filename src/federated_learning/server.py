@@ -98,6 +98,7 @@ def execute_client_training(
         client_config["telemetry_enabled"] = monitor.enabled
         client_config["telemetry_synchronize_cuda"] = monitor.synchronize_cuda
         client_trainer = ClientTrainer(client_id, client_config, gpu_id or 0)
+        client_trainer.resource_monitor = monitor
         weights = client_trainer.train(round_num, learning_rate)
         if weights:
             status = "success"
@@ -259,10 +260,20 @@ class FederatedServer:
             for row in self.client_resource_metrics
             if isinstance(row.get("gpu_energy_joules"), (int, float))
         ]
+        train_energy_values = [
+            row.get("train_gpu_energy_joules")
+            for row in self.client_resource_metrics
+            if isinstance(row.get("train_gpu_energy_joules"), (int, float))
+        ]
         peak_vram_values = [
             row.get("cuda_memory_reserved_peak_bytes")
             for row in self.client_resource_metrics
             if isinstance(row.get("cuda_memory_reserved_peak_bytes"), (int, float))
+        ]
+        delta_vram_values = [
+            row.get("gpu_memory_used_delta_peak_bytes")
+            for row in self.client_resource_metrics
+            if isinstance(row.get("gpu_memory_used_delta_peak_bytes"), (int, float))
         ]
         self.telemetry_writer.write_summary(
             {
@@ -296,8 +307,14 @@ class FederatedServer:
                 "client_gpu_energy_joules_sum": sum(energy_values)
                 if energy_values
                 else None,
+                "client_train_gpu_energy_joules_sum": sum(train_energy_values)
+                if train_energy_values
+                else None,
                 "client_cuda_reserved_peak_bytes_max": max(peak_vram_values)
                 if peak_vram_values
+                else None,
+                "client_gpu_memory_delta_peak_bytes_max": max(delta_vram_values)
+                if delta_vram_values
                 else None,
             }
         )

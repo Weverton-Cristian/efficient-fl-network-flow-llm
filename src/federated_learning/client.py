@@ -137,6 +137,7 @@ class ClientTrainer:
                 "sequence_classification."
             )
         self.last_training_metrics = {}
+        self.resource_monitor = None
 
     def _telemetry_synchronize_cuda(self):
         """Synchronize timing boundaries only when telemetry requests it."""
@@ -254,7 +255,7 @@ class ClientTrainer:
 
     def _load_qlora_model(self, model_path, hf_kwargs, train_dtype, device):
         from bitsandbytes.nn import Linear4bit
-        from peft import PeftConfig, prepare_model_for_kbit_training
+        from peft import PeftConfig
         from transformers import BitsAndBytesConfig
 
         from src.utils.peft_utils import install_modules_to_save_dtype_bridges
@@ -282,16 +283,33 @@ class ClientTrainer:
         if not quantized_layers:
             raise RuntimeError("QLoRA client did not load any quantized 4-bit layers.")
 
-        # Match the baseline's gradient checkpointing policy. The LoRA casting
-        # helper would cast packed 4-bit weights to a floating-point tensor.
-        backbone = prepare_model_for_kbit_training(backbone, use_gradient_checkpointing=False)
+        use_gradient_checkpointing = bool(self.config.get("gradient_checkpointing", False))
+        if use_gradient_checkpointing:
+            if hasattr(backbone, "config") and hasattr(backbone.config, "use_cache"):
+                backbone.config.use_cache = False
+            backbone.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
+            if hasattr(backbone, "enable_input_require_grads"):
+                backbone.enable_input_require_grads()
+
+        # Cast only wrapped trainable modules (e.g. score) to FP32 before PEFT
+        # clones them; frozen embeddings and norms remain in train_dtype.
+        for mod_name in adapter_config.modules_to_save or ():
+            if hasattr(backbone, mod_name):
+                getattr(backbone, mod_name).to(torch.float32)
+
         model = PeftModel.from_pretrained(
             backbone, model_path, config=adapter_config, is_trainable=True, torch_device=device
         )
+        for param in model.parameters():
+            if param.requires_grad and param.dtype != torch.float32:
+                param.data = param.data.float()
         install_modules_to_save_dtype_bridges(model)
         print(
             f"  QLoRA on {device}: {quantized_layers} NF4 layers, "
-            f"double quantization, compute={train_dtype}"
+            f"double quantization, compute={train_dtype}, "
+            f"gradient_checkpointing={use_gradient_checkpointing}"
         )
         return model
 
@@ -392,6 +410,10 @@ class ClientTrainer:
             self.last_training_metrics["model_load_seconds"] = (
                 time.perf_counter() - model_load_started
             )
+            if torch.cuda.is_available():
+                self.last_training_metrics["cuda_memory_model_load_bytes"] = float(
+                    torch.cuda.memory_allocated(self.gpu_id)
+                )
         if bool(self.config.get("legacy_flresults_layout", False)):
             client_dataset_path = os.path.join(
                 self.config["results_path"],
@@ -682,10 +704,14 @@ class ClientTrainer:
         self.last_training_metrics["trainer_setup_seconds"] = (
             trainer_train_started - trainer_setup_started
         )
+        if self.resource_monitor is not None and hasattr(self.resource_monitor, "begin_phase"):
+            self.resource_monitor.begin_phase("train")
         try:
             train_output = trainer.train()
         finally:
             self._telemetry_synchronize_cuda()
+            if self.resource_monitor is not None and hasattr(self.resource_monitor, "end_phase"):
+                self.resource_monitor.end_phase("train")
             self.last_training_metrics["trainer_train_seconds"] = (
                 time.perf_counter() - trainer_train_started
             )

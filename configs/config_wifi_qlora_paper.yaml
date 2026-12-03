@@ -1,0 +1,95 @@
+# Perfil QLoRA alinhado ao artigo (Dettmers et al., 2023): NF4, Double Quantization, BF16, gradient checkpointing e LoRA em todas as camadas lineares.
+simulation_name: qlora_artigo_12r_50c_r8
+dataset_name: wifi
+description: Balanced WiFi/network-flow classification using CIC-IDS2018 Tuesday flows
+  with supervised federated sequence classification and QLoRA aligned to Dettmers et al. (2023)
+  (NF4, double quantization, BF16 compute, gradient checkpointing, LoRA on all linear layers).
+data_base_path: ./data/
+results_path: ./results/
+raw_csv_file: Thuesday-20-02-2018_TrafficForML_CICFlowMeter.csv
+label_column: Label
+normal_label_values: [Benign]
+wifi_content_columns:
+  - Protocol
+  - Flow Duration
+  - Tot Fwd Pkts
+  - Tot Bwd Pkts
+  - TotLen Fwd Pkts
+  - TotLen Bwd Pkts
+  - Flow Byts/s
+  - Flow Bytes/s
+  - Flow Pkts/s
+  - Flow IAT Mean
+  - Fwd IAT Mean
+  - Bwd IAT Mean
+  - Pkt Len Mean
+  - Pkt Len Var
+  - SYN Flag Cnt
+  - ACK Flag Cnt
+  - PSH Flag Cnt
+
+training_task: sequence_classification
+num_labels: 2
+anomaly_label_id: 1
+wifi_split_strategy: balanced_binary
+balanced_anchor: minority
+balanced_class_cap: null
+train_fraction_per_class: 0.8
+random_seed: 42
+test_balance: false
+raw_nrows: null
+calibration_benign_cap: 35000
+
+model_name: HuggingFaceTB/SmolLM-135M
+hf_revision: 1d461723eec654e65efdc40cf49301c89c0c92f4
+lora: true
+lora_rank: 8
+lora_alpha_multiplier: 2
+lora_dropout: 0.05
+lora_target_modules:
+  - q_proj
+  - k_proj
+  - v_proj
+  - o_proj
+  - gate_proj
+  - up_proj
+  - down_proj
+client_qlora: true
+gradient_checkpointing: true
+
+# Use uma GPU visível ao processo para manter o lote efetivo da referência.
+use_parallel_training: true
+max_parallel_gpus: 2
+num_rounds: 12
+num_clients: 50
+client_frac: 0.2
+client_selection_strategy: uniform
+data_distribution_strategy: iid
+max_steps: 200
+num_train_epochs: 1
+logging_steps: 500
+batch_size: 2
+dataloader_num_workers: 6
+dataloader_pin_memory: true
+dataloader_persistent_workers: true
+initial_lr: 0.001
+lr_scheduler_type: constant
+warmup_steps: 0
+train_torch_dtype: bfloat16
+train_mixed_precision: bf16
+
+force_reprocess_data: false
+evaluator_version: new
+accuracy_method: shifted
+eval_batch_size: 8
+eval_use_autocast: false
+eval_torch_dtype: float32
+calibration_source: calibration_benign
+calibration_num_samples: 35000
+hf_offline: true
+hf_local_files_only: true
+top_k_values: [1]
+threshold_selection: fpr_target
+fpr_target: 0.1
+f1_threshold_steps: 101
+telemetry_enabled: true

@@ -71,15 +71,20 @@ CLIENT_RESOURCE_FIELDS = [
     "cuda_memory_reserved_initial_bytes",
     "cuda_memory_reserved_end_bytes",
     "cuda_memory_reserved_peak_bytes",
+    "cuda_memory_model_load_bytes",
     "gpu_memory_used_initial_bytes",
     "gpu_memory_used_end_bytes",
     "gpu_memory_used_peak_bytes",
+    "gpu_memory_used_delta_peak_bytes",
     "gpu_utilization_percent_mean",
     "gpu_utilization_percent_peak",
     "gpu_power_watts_mean",
     "gpu_power_watts_peak",
     "gpu_energy_joules",
     "gpu_energy_source",
+    "train_gpu_utilization_percent_mean",
+    "train_gpu_power_watts_mean",
+    "train_gpu_energy_joules",
 ]
 
 ROUND_RESOURCE_FIELDS = [

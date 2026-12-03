@@ -57,6 +57,44 @@ class ConfigValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigValidationError, "path separators"):
             self.validate(simulation_name="../other-run")
 
+    def test_gradient_checkpointing_must_be_boolean(self):
+        self.assertTrue(self.validate(gradient_checkpointing=True)["gradient_checkpointing"])
+        self.assertFalse(self.validate(gradient_checkpointing=False)["gradient_checkpointing"])
+        for invalid in ("true", 1):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ConfigValidationError, "gradient_checkpointing"):
+                    self.validate(gradient_checkpointing=invalid)
+
+    def test_qlora_paper_profile_is_valid(self):
+        with open("configs/config_wifi_qlora_paper.yaml", encoding="utf-8") as handle:
+            paper = yaml.safe_load(handle)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            validated = validate_config(paper)
+        self.assertTrue(validated["client_qlora"])
+        self.assertTrue(validated["gradient_checkpointing"])
+        self.assertEqual(validated["train_torch_dtype"], "bfloat16")
+        self.assertEqual(validated["train_mixed_precision"], "bf16")
+        self.assertEqual(
+            validated["lora_target_modules"],
+            ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+        )
+
+    def test_lora_target_modules_validation(self):
+        self.assertEqual(
+            self.validate(lora_target_modules=["q_proj", "v_proj"])["lora_target_modules"],
+            ["q_proj", "v_proj"],
+        )
+        self.assertEqual(
+            self.validate(lora_target_modules="q_proj, v_proj")["lora_target_modules"],
+            "q_proj, v_proj",
+        )
+        self.assertIsNone(self.validate(lora_target_modules=None)["lora_target_modules"])
+        for invalid in ([], "", [""], 123):
+            with self.subTest(value=invalid):
+                with self.assertRaisesRegex(ConfigValidationError, "lora_target_modules"):
+                    self.validate(lora_target_modules=invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

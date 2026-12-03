@@ -40,6 +40,57 @@ Os comandos acima podem ser usados a partir de qualquer clone da `main`. Para
 comparar tempo, memória e energia, use os resultados de LoRA e QLoRA da mesma
 GPU e do mesmo servidor.
 
+## Experimento LoRA × QLoRA alinhado aos artigos (branch `main`)
+
+> [!NOTE]
+> O comando `bash run.sh` continua executando o commit congelado `20ccd5a` para reproduzir o estudo de referência anterior. As melhorias de QLoRA e de telemetria detalhada abaixo ficam disponíveis ao executar diretamente com `main.py` na branch `main`.
+
+### O que mudou na `main`
+
+- **QLoRA alinhado a Dettmers et al. (2023) em [`configs/config_wifi_qlora_paper.yaml`](configs/config_wifi_qlora_paper.yaml):**
+  - **NF4 4-bit + Double Quantization** nas 210 camadas lineares do backbone (`bnb_4bit_quant_type="nf4"`, `bnb_4bit_use_double_quant=True`).
+  - **Embeddings e normas congeladas em 16-bit (`bfloat16`, ~54 MiB):** removido `prepare_model_for_kbit_training()` para evitar o upcast automático de `embed_tokens` para `float32` (~108 MiB), mantendo em `float32` apenas os adaptadores LoRA treináveis e o cabeçalho `score` (com *dtype bridges* para `modules_to_save`).
+  - **Precisão de computação em `bfloat16`** (`train_torch_dtype: bfloat16`, `train_mixed_precision: bf16`), compatível nativamente com GPUs Ampere/Ada/Blackwell sem necessidade de `GradScaler`.
+  - **`gradient_checkpointing: true`** configurável (opt-in, padrão `false`, validado em `src/config_validation.py`, com `use_cache=False`, `use_reentrant=False` e `enable_input_require_grads()`).
+  - **`lora_target_modules` em todas as 7 camadas lineares** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, totalizando `2.443.392` parâmetros treináveis).
+- **LoRA (Hu et al., 2021) preservado:** executado com [`configs/config_wifi_qlora_12r.yaml`](configs/config_wifi_qlora_12r.yaml) e `--set client_qlora=false` (`float16`, `q_proj`/`v_proj`, `461.952` parâmetros treináveis, sem `gradient_checkpointing`), compartilhando exatamente o mesmo dataset processado e a mesma telemetria da `main`.
+- **Telemetria isolada para comparação justa:** mede `cuda_memory_model_load_bytes` (VRAM logo após carregar o modelo), `gpu_memory_used_delta_peak_bytes` (incremento líquido do NVML descontando o contexto CUDA fixo) e uma janela exclusiva do loop `trainer.train()` (`train_gpu_energy_joules`, `train_gpu_power_watts_mean`, `train_gpu_utilization_percent_mean`).
+
+### Passo a passo para rodar LoRA × QLoRA na `main`
+
+1. **Garantir ambiente, dataset e cache do modelo prontos** (usando `.venv-reference` ou `uv` com `requirements-reference.txt`):
+
+```bash
+bash scripts/fetch_cicids2018_tuesday.sh
+```
+
+*(Na primeira execução na `main` sem cache local do Hugging Face, adicione `--set hf_offline=false --set hf_local_files_only=false` para baixar a revisão fixada do `SmolLM-135M`.)*
+
+2. **Executar LoRA e QLoRA sequencialmente na mesma GPU** (ex.: GPU `0`, mantendo apenas 1 GPU visível via `CUDA_VISIBLE_DEVICES` como exigido por `client_qlora`):
+
+```bash
+# 1) LoRA (Hu et al., 2021) com a nova telemetria
+CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 .venv-reference/bin/python -u main.py \
+  --config configs/config_wifi_qlora_12r.yaml \
+  --set client_qlora=false \
+  --set num_rounds=12 \
+  --set simulation_name=comparacao_lora_12r
+
+# 2) QLoRA alinhado ao artigo (Dettmers et al., 2023)
+CUDA_VISIBLE_DEVICES=0 HF_HUB_OFFLINE=1 .venv-reference/bin/python -u main.py \
+  --config configs/config_wifi_qlora_paper.yaml \
+  --set num_rounds=12 \
+  --set simulation_name=comparacao_qlora_artigo_12r
+```
+
+*(Para uma validação rápida antes das 12 rodadas, substitua `--set num_rounds=12` por `--set num_rounds=1`.)*
+
+3. **Regerar apenas os gráficos de uma execução existente (opcional):**
+
+```bash
+.venv-reference/bin/python -m src.evaluation.plots results/comparacao_qlora_artigo_12r
+```
+
 ## Estado desta versão
 
 - O CSV bruto e todos os artefatos derivados ficam fora do Git.
@@ -215,12 +266,12 @@ Os resultados ficam em `results/<simulation_name>/`:
 - `run_manifest.json` e `resolved_config.yaml`: configuração resolvida,
   ambiente, commit e identidade do dataset;
 - `round_<n>/global_model/`: adapter/modelo global de cada rodada;
-- `client_resource_metrics.csv`: tempo, CPU, RAM, CUDA/NVML e energia por
-  tentativa de cliente;
+- `client_resource_metrics.csv`: tempo por fase, CPU, RAM, CUDA do PyTorch (incluindo `cuda_memory_model_load_bytes` e picos alocado/reservado), NVML bruto e líquido (`gpu_memory_used_delta_peak_bytes = peak - initial`) e métricas de GPU tanto da participação completa quanto isoladas na janela de treino (`train_gpu_utilization_percent_mean`, `train_gpu_power_watts_mean`, `train_gpu_energy_joules`);
 - `round_resource_metrics.csv`: duração e status de cada rodada;
-- `training_resource_summary.json`: resumo da telemetria;
+- `training_resource_summary.json`: resumo da telemetria (incluindo `client_gpu_memory_delta_peak_bytes_max` e `client_train_gpu_energy_joules_sum` ao lado das métricas globais);
 - `communication_metrics.csv`: volume de parâmetros e cobertura dos clientes;
-- `f1_scores_*.csv`: limiar, F1, precisão, recall e FPR benigno.
+- `f1_scores_*.csv`: limiar, F1, precisão, recall e FPR benigno;
+- `graficos/`: 6 gráficos PNG por execução (destacando VRAM do modelo no PyTorch, VRAM líquida NVML Δ e séries Total cliente vs Treino para utilização, potência e energia, com fallback retrocompatível para CSVs antigos).
 
 As escritas críticas usam arquivos temporários e substituição atômica. O cache
 processado só é aceito quando seu manifest corresponde ao CSV e à configuração;

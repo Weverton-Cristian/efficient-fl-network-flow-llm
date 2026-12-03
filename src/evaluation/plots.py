@@ -207,44 +207,78 @@ def _resource_plots(output_dir, clients):
     def values(field, scale=1, aggregate=mean):
         return _values_by_round(clients, field, scale, aggregate)
 
+    vram_model = values("cuda_memory_model_load_bytes", 1 / 2**20, max)
+    vram_delta = values("gpu_memory_used_delta_peak_bytes", 1 / 2**20, max)
     vram = values("gpu_memory_used_peak_bytes", 1 / 2**30, max)
     ram = values("process_tree_rss_peak_bytes", 1 / 2**30, max)
-    memory_description = (
-        "A VRAM do PyTorch mede o que o processo alocou ou reservou. A VRAM do NVML mede a GPU "
-        "inteira. Cada ponto de memória mostra o maior pico observado entre os clientes da rodada. "
-        "RAM e CPU incluem os subprocessos dos clientes. A CPU é a média por cliente em núcleos "
-        "equivalentes. Um núcleo equivalente corresponde a 100% de uso de um núcleo lógico."
-    )
-    if vram and ram:
-        memory_description += (f" Os maiores picos registrados foram {_number(max(vram.values()))} GiB de VRAM "
-                               f"na GPU e {_number(max(ram.values()))} GiB de RAM RSS.")
+    if vram_delta:
+        memory_description = (
+            "A VRAM do PyTorch mede o modelo carregado e o que o processo alocou ou reservou. "
+            "A VRAM líquida do NVML desconta a memória inicial da GPU (contexto CUDA fixo) para mostrar o incremento real. "
+            "Cada ponto de memória mostra o maior pico observado entre os clientes da rodada. "
+            "RAM e CPU incluem os subprocessos dos clientes."
+        )
+        if ram:
+            memory_description += (
+                f" Os maiores picos registrados foram {_number(max(vram_delta.values()), 1)} MiB líquidos de VRAM "
+                f"no NVML e {_number(max(ram.values()))} GiB de RAM RSS."
+            )
+        nvml_panel = ("VRAM líquida da GPU (NVML Δ)", "MiB", {"Pico Δ": vram_delta})
+    else:
+        memory_description = (
+            "A VRAM do PyTorch mede o que o processo alocou ou reservou. A VRAM do NVML mede a GPU "
+            "inteira. Cada ponto de memória mostra o maior pico observado entre os clientes da rodada. "
+            "RAM e CPU incluem os subprocessos dos clientes. A CPU é a média por cliente em núcleos "
+            "equivalentes. Um núcleo equivalente corresponde a 100% de uso de um núcleo lógico."
+        )
+        if vram and ram:
+            memory_description += (
+                f" Os maiores picos registrados foram {_number(max(vram.values()))} GiB de VRAM "
+                f"na GPU e {_number(max(ram.values()))} GiB de RAM RSS."
+            )
+        nvml_panel = ("VRAM da GPU inteira (NVML)", "GiB", {"Pico": vram})
+
+    pytorch_series = {
+        "Alocada": values("cuda_memory_allocated_peak_bytes", 1 / 2**20, max),
+        "Reservada": values("cuda_memory_reserved_peak_bytes", 1 / 2**20, max),
+    }
+    if vram_model:
+        pytorch_series = {"Modelo": vram_model, **pytorch_series}
+
     memory = _render(
         output_dir / "memoria_e_cpu_por_rodada.png", "Memória e CPU dos clientes", memory_description,
         [
-            ("VRAM do PyTorch", "MiB", {
-                "Alocada": values("cuda_memory_allocated_peak_bytes", 1 / 2**20, max),
-                "Reservada": values("cuda_memory_reserved_peak_bytes", 1 / 2**20, max),
-            }),
-            ("VRAM da GPU inteira (NVML)", "GiB", {"Pico": vram}),
+            ("VRAM do PyTorch", "MiB", pytorch_series),
+            nvml_panel,
             ("RAM dos processos (RSS)", "GiB", {"Pico": ram}),
             ("Uso médio de CPU", "Núcleos equivalentes", {"CPU": values("process_tree_cpu_percent_mean", 0.01)}),
         ],
     )
     energy = values("gpu_energy_joules", 0.001, sum)
+    train_energy = values("train_gpu_energy_joules", 0.001, sum)
+    util = values("gpu_utilization_percent_mean")
+    train_util = values("train_gpu_utilization_percent_mean")
+    power = values("gpu_power_watts_mean")
+    train_power = values("train_gpu_power_watts_mean")
     description = (
         "Utilização e potência da GPU são médias das medições durante as participações dos clientes. "
         "A vazão mede amostras processadas por segundo no treino local. A energia soma os intervalos "
-        "monitorados de treino local com leitura disponível e pode contar intervalos sobrepostos na mesma GPU. "
-        "A medição de energia cobre a GPU inteira durante esses intervalos."
+        "monitorados com leitura disponível e destaca a janela exclusiva de treino quando registrada."
     )
-    if energy:
+    if train_energy:
+        description += f" A energia acumulada no treino foi de {_number(sum(train_energy.values()))} kJ (total cliente: {_number(sum(energy.values()))} kJ)."
+    elif energy:
         description += f" A soma dos intervalos registrados foi de {_number(sum(energy.values()))} kJ."
+
+    util_series = {"Total cliente": util, "Treino": train_util} if train_util else {"Utilização": util}
+    power_series = {"Total cliente": power, "Treino": train_power} if train_power else {"Potência": power}
+    energy_series = {"Total cliente": energy, "Treino": train_energy} if train_energy else {"Energia": energy}
     gpu = _render(
         output_dir / "gpu_e_vazao_por_rodada.png", "GPU, energia e vazão do treino local", description,
         [
-            ("Utilização média da GPU", "%", {"Utilização": values("gpu_utilization_percent_mean")}),
-            ("Potência média da GPU", "W", {"Potência": values("gpu_power_watts_mean")}),
-            ("Energia nas participações monitoradas", "kJ", {"Energia": energy}),
+            ("Utilização média da GPU", "%", util_series),
+            ("Potência média da GPU", "W", power_series),
+            ("Energia nas participações monitoradas", "kJ", energy_series),
             ("Vazão média por cliente", "Amostras/s", {"Vazão": values("train_samples_per_second")}),
         ],
     )

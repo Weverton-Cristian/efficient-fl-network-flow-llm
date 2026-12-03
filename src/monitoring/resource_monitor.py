@@ -163,6 +163,7 @@ class ResourceMonitor:
         self._error_keys: set[str] = set()
         self._fatal_error: RuntimeError | None = None
         self._sample_lock = threading.Lock()
+        self._collect_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._defer_nvml_shutdown_to_sampler = False
@@ -172,6 +173,7 @@ class ResourceMonitor:
         self._running = False
         self._start_monotonic: float | None = None
         self._start_time_utc: str | None = None
+        self._phase_windows: dict[str, tuple[float, float | None]] = {}
         self._metrics: dict[str, Any] | None = None
 
     @property
@@ -228,6 +230,33 @@ class ResourceMonitor:
             self._shutdown_nvml()
             raise
         return self
+
+    def begin_phase(self, name: str) -> None:
+        """Mark the start of a named phase (e.g. 'train') and capture a boundary sample."""
+        if not (self.enabled and self._running and self._start_monotonic is not None):
+            return
+        self._collect_sample()
+        with self._sample_lock:
+            start_elapsed = (
+                self._samples[-1]["elapsed_seconds"]
+                if self._samples
+                else max(0.0, time.perf_counter() - self._start_monotonic)
+            )
+        self._phase_windows[name] = (start_elapsed, None)
+
+    def end_phase(self, name: str) -> None:
+        """Mark the end of a named phase and capture a boundary sample."""
+        if not (self.enabled and self._running and self._start_monotonic is not None):
+            return
+        self._collect_sample()
+        with self._sample_lock:
+            end_elapsed = (
+                self._samples[-1]["elapsed_seconds"]
+                if self._samples
+                else max(0.0, time.perf_counter() - self._start_monotonic)
+            )
+        start_elapsed = self._phase_windows.get(name, (end_elapsed, None))[0]
+        self._phase_windows[name] = (start_elapsed, end_elapsed)
 
     def stop(self) -> dict[str, Any]:
         """Stop sampling, summarize the window and return serializable metrics."""
@@ -299,6 +328,7 @@ class ResourceMonitor:
         self._defer_nvml_shutdown_to_sampler = False
         self._sampler_finished = False
         self._thread_state_lock = threading.Lock()
+        self._phase_windows = {}
         self._metrics = None
 
     def _initialize_collectors(self) -> None:
@@ -677,6 +707,10 @@ class ResourceMonitor:
                     self._shutdown_nvml()
 
     def _collect_sample(self) -> None:
+        with self._collect_lock:
+            self._collect_sample_unlocked()
+
+    def _collect_sample_unlocked(self) -> None:
         if self._start_monotonic is None:
             return
         sample: dict[str, float] = {
@@ -879,6 +913,13 @@ class ResourceMonitor:
         self._add_initial_end_peak(
             metrics, samples, "gpu_memory_used_bytes", "gpu_memory_used"
         )
+        initial_gpu_mem = metrics.get("gpu_memory_used_initial_bytes")
+        peak_gpu_mem = metrics.get("gpu_memory_used_peak_bytes")
+        metrics["gpu_memory_used_delta_peak_bytes"] = (
+            max(0.0, peak_gpu_mem - initial_gpu_mem)
+            if initial_gpu_mem is not None and peak_gpu_mem is not None
+            else None
+        )
 
         # CUDA exposes allocator peaks directly, which may be higher than any
         # periodic sample. Prefer those counters for the final peak values.
@@ -906,6 +947,27 @@ class ResourceMonitor:
         energy, source = self._calculate_energy(samples)
         metrics["gpu_energy_joules"] = energy
         metrics["gpu_energy_source"] = source
+
+        train_window = self._phase_windows.get("train")
+        if train_window is not None and train_window[1] is not None:
+            start_t, end_t = train_window
+            train_samples = [
+                sample
+                for sample in samples
+                if start_t <= sample.get("elapsed_seconds", -1.0) <= end_t
+            ]
+            metrics["train_gpu_utilization_percent_mean"] = _mean(
+                self._values(train_samples, "gpu_utilization_percent")
+            )
+            metrics["train_gpu_power_watts_mean"] = _mean(
+                self._values(train_samples, "gpu_power_watts")
+            )
+            train_energy, _ = self._calculate_energy(train_samples)
+            metrics["train_gpu_energy_joules"] = train_energy
+        else:
+            metrics["train_gpu_utilization_percent_mean"] = None
+            metrics["train_gpu_power_watts_mean"] = None
+            metrics["train_gpu_energy_joules"] = None
 
         if self.save_raw_samples:
             metrics["raw_samples"] = samples
